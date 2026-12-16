@@ -17,6 +17,8 @@ jobs:
     # This fork publishes Android releases only. Never publish on upstream or PR runners.
     if: github.repository == 'demonerdpity/lx-pure'
     runs-on: ubuntu-latest
+    outputs:
+      signing_configured: ${{ steps.signing.outputs.configured }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,7 +35,27 @@ jobs:
           test -n "$VERSION"
           test "$GITHUB_REF_NAME" = "v$VERSION"
           ./gradlew :app:testDebugUnitTest --stacktrace
+      - name: Check whether release signing is configured
+        id: signing
+        shell: bash
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_CERT_SHA256: ${{ secrets.RELEASE_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          for name in RELEASE_KEYSTORE_BASE64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD RELEASE_CERT_SHA256; do
+            if [[ -z "${!name-}" ]]; then
+              echo 'configured=false' >> "$GITHUB_OUTPUT"
+              echo '::notice title=Automatic release skipped::Signing secrets are not configured. Use the owner-signed APK for a manual release.'
+              exit 0
+            fi
+          done
+          echo 'configured=true' >> "$GITHUB_OUTPUT"
       - name: Build with the fork's fixed signing key
+        if: steps.signing.outputs.configured == 'true'
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
@@ -65,6 +87,7 @@ jobs:
           printf '%s\n' "$CERT" > android_out/CERTIFICATE-SHA256.txt
           (cd android_out && sha256sum "$APK" > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.configured == 'true'
         with:
           name: signed-android-release
           path: android_out/
@@ -72,6 +95,7 @@ jobs:
 
   release:
     needs: build
+    if: needs.build.result == 'success' && needs.build.outputs.signing_configured == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
