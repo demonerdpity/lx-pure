@@ -931,7 +931,9 @@ private fun LxPureRoot(container: AppContainer) {
                                 showToast("已清理音频与封面缓存")
                             }
                         },
-                        onCheckUpdate = { container.appUpdateManager.checkForUpdate(manual = true) }
+                        onCheckUpdate = { container.appUpdateManager.checkForUpdate(manual = true) },
+                        libraryRepository = container.libraryRepository,
+                        localFavorites = favorites
                     )
 
                     SubRoute.SourceManager -> SourceManagerScreen(

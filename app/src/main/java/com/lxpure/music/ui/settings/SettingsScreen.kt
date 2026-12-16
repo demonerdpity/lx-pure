@@ -42,6 +42,8 @@ import com.lxpure.music.BuildConfig
 import com.lxpure.music.core.musicsdk.FormatUtils
 import com.lxpure.music.domain.model.AppSettings
 import com.lxpure.music.domain.model.AudioQuality
+import com.lxpure.music.data.repository.LibraryRepository
+import com.lxpure.music.domain.model.Track
 import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.domain.model.UserApiRuntimeStatus
 import com.lxpure.music.domain.model.UserApiSource
@@ -67,7 +69,9 @@ fun SettingsScreen(
     onToggleTranslation: (Boolean) -> Unit,
     onScanLocalMusic: () -> Unit,
     onClearCache: () -> Unit,
-    onCheckUpdate: () -> Unit = {}
+    onCheckUpdate: () -> Unit = {},
+    libraryRepository: LibraryRepository,
+    localFavorites: List<Track>
 ) {
     val lxColors = LocalLxColors.current
     val readyCount = sources.count { it.enabled && it.status == UserApiRuntimeStatus.READY }
@@ -307,7 +311,14 @@ fun SettingsScreen(
                 }
             }
 
-            // 5. About
+            // 5. Sync
+            item {
+                SettingsGroup(title = "同步") {
+                    LxSyncSettingsRow(libraryRepository, localFavorites)
+                }
+            }
+
+            // 6. About
             item {
                 SettingsGroup(title = "关于轻雪音乐") {
                     Row(

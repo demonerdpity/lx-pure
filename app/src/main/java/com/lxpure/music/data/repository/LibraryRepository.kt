@@ -9,6 +9,7 @@ import com.lxpure.music.data.local.PlaylistTrackEntity
 import com.lxpure.music.data.local.SearchHistoryEntity
 import com.lxpure.music.data.local.roomJson
 import com.lxpure.music.domain.model.DownloadRecord
+import com.lxpure.music.domain.model.LibraryLimits
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.domain.model.UserPlaylist
 import kotlinx.coroutines.Dispatchers
@@ -36,8 +37,8 @@ data class AddTracksResult(
 class LibraryRepository(private val db: AppDatabase) {
 
     companion object {
-        const val MAX_TOTAL_PLAYLISTS = 200
-        const val MAX_TRACKS_PER_PLAYLIST = 5_000
+        const val MAX_TOTAL_PLAYLISTS = LibraryLimits.MAX_TOTAL_PLAYLISTS
+        const val MAX_TRACKS_PER_PLAYLIST = LibraryLimits.MAX_TRACKS_PER_PLAYLIST
         const val MAX_PLAYLIST_NAME_LENGTH = 60
 
         fun isCustomPlaylist(sourceUrl: String?): Boolean = sourceUrl.isNullOrBlank()

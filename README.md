@@ -1,5 +1,7 @@
 # 轻雪音乐 (LX Pure)
 
+> **Android 洛雪同步分支**：见[同步说明](docs/lx-sync.md)及[本分支的 GitHub Releases](https://github.com/demonerdpity/lx-pure/releases)。下方保留上游项目的双端介绍。
+
 <p align="center">
   <strong>Android（Kotlin + Jetpack Compose + Media3 + QuickJS）与 iOS（SwiftUI + AVFoundation + JavaScriptCore）双端原生极简音乐播放器</strong>
 </p>

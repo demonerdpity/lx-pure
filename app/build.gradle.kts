@@ -34,11 +34,12 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.lxpure.music"
+        applicationId = "io.github.demonerdpity.lxpure.sync"
         minSdk = 26
         targetSdk = 35
-        versionCode = 22
-        versionName = "1.1.17"
+        versionCode = 23
+        versionName = "1.1.18"
+        buildConfigField("boolean", "LX_SYNC_ALLOW_LOOPBACK", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -68,12 +69,16 @@ android {
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else {
-                signingConfigs.getByName("debug")
+                null
             }
         }
         debug {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
+            buildConfigField(
+                "boolean", "LX_SYNC_ALLOW_LOOPBACK",
+                (project.findProperty("lxSyncSmoke") == "true").toString()
+            )
         }
     }
 

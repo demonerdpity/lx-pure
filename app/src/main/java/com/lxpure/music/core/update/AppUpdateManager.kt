@@ -84,7 +84,7 @@ class AppUpdateManager(
 ) {
     companion object {
         private const val TAG = "AppUpdateManager"
-        const val GITHUB_OWNER = "4everwrf"
+        const val GITHUB_OWNER = "demonerdpity"
         const val GITHUB_REPO = "lx-pure"
         const val LATEST_RELEASE_API_URL =
             "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
