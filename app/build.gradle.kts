@@ -37,8 +37,8 @@ android {
         applicationId = "io.github.demonerdpity.lxpure.sync"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "1.1.18"
+        versionCode = 24
+        versionName = "1.1.19"
         buildConfigField("boolean", "LX_SYNC_ALLOW_LOOPBACK", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -155,5 +155,6 @@ dependencies {
 
     // Unit Tests
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.xerial:sqlite-jdbc:3.41.2.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }

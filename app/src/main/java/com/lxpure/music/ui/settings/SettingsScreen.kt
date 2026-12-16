@@ -42,8 +42,7 @@ import com.lxpure.music.BuildConfig
 import com.lxpure.music.core.musicsdk.FormatUtils
 import com.lxpure.music.domain.model.AppSettings
 import com.lxpure.music.domain.model.AudioQuality
-import com.lxpure.music.data.repository.LibraryRepository
-import com.lxpure.music.domain.model.Track
+import com.lxpure.music.core.sync.LxAutoSync
 import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.domain.model.UserApiRuntimeStatus
 import com.lxpure.music.domain.model.UserApiSource
@@ -51,7 +50,7 @@ import com.lxpure.music.ui.components.GlassCard
 import com.lxpure.music.ui.theme.LocalLxColors
 
 @Composable
-fun SettingsScreen(
+internal fun SettingsScreen(
     settings: AppSettings,
     sources: List<UserApiSource>,
     downloadedBytes: Long,
@@ -70,8 +69,7 @@ fun SettingsScreen(
     onScanLocalMusic: () -> Unit,
     onClearCache: () -> Unit,
     onCheckUpdate: () -> Unit = {},
-    libraryRepository: LibraryRepository,
-    localFavorites: List<Track>
+    lxAutoSync: LxAutoSync
 ) {
     val lxColors = LocalLxColors.current
     val readyCount = sources.count { it.enabled && it.status == UserApiRuntimeStatus.READY }
@@ -314,7 +312,7 @@ fun SettingsScreen(
             // 5. Sync
             item {
                 SettingsGroup(title = "同步") {
-                    LxSyncSettingsRow(libraryRepository, localFavorites)
+                    LxSyncSettingsRow(lxAutoSync)
                 }
             }
 

@@ -19,6 +19,8 @@ import javax.crypto.spec.PSource
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -74,6 +76,7 @@ internal class LxSyncClient(
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .callTimeout(20, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
         .build()
 ) {
     fun normalizeAddress(raw: String): HttpUrl {
@@ -136,12 +139,12 @@ internal class LxSyncClient(
             LxSyncDevice(url.toString(), serverId, id, key, info.string("serverName").orEmpty().take(140))
         }
 
-    suspend fun open(device: LxSyncDevice): LxSyncConnection {
+    suspend fun open(device: LxSyncDevice, liveUpdates: Boolean = false): LxSyncConnection {
         val url = normalizeAddress(device.address).route("socket").newBuilder()
             .addQueryParameter("i", device.clientId)
             .addQueryParameter("t", aesEncrypt("lx-music connect", device.secret))
             .build()
-        val connection = LxSyncConnection()
+        val connection = LxSyncConnection(liveUpdates)
         connection.socket = http.newWebSocket(Request.Builder().url(url).build(), connection)
         try {
             withTimeout(35_000) { connection.ready.await() }
@@ -168,10 +171,19 @@ internal class LxSyncClient(
     }
 }
 
-internal class LxSyncConnection : WebSocketListener(), AutoCloseable {
+internal class LxIncomingDelta(
+    val action: JsonObject,
+    private val acknowledge: () -> Unit,
+) {
+    fun complete() = acknowledge()
+}
+
+internal class LxSyncConnection(private val liveUpdates: Boolean = false) : WebSocketListener(), AutoCloseable {
     @Volatile lateinit var socket: WebSocket
     internal val ready = CompletableDeferred<Unit>()
     private val pending = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+    private val events = Channel<LxIncomingDelta>(32)
+    val incoming: ReceiveChannel<LxIncomingDelta> get() = events
     private val changed = AtomicBoolean(false)
     private val ended = AtomicBoolean(false)
     private var featureAccepted = false
@@ -190,7 +202,7 @@ internal class LxSyncConnection : WebSocketListener(), AutoCloseable {
             if (path.isNullOrEmpty()) {
                 val reply = pending.remove(name) ?: return
                 if (request["error"] == null || request["error"] == JsonNull) reply.complete(Unit)
-                else reply.completeExceptionally(LxSyncException("服务器没有确认这次添加，请刷新后核对。"))
+                else reply.completeExceptionally(LxSyncException("服务器没有确认本次修改。"))
                 return
             }
             if (path.size != 1) {
@@ -221,9 +233,18 @@ internal class LxSyncConnection : WebSocketListener(), AutoCloseable {
                     listFinished = true
                     JsonNull
                 }
-                // Invalidate the old preview on notification. Next preview reads a fresh snapshot
-                // instead of guessing part of the server's mutation rules.
                 "onListSyncAction" -> {
+                    if (liveUpdates) {
+                        val delta = requireObject(input?.firstOrNull())
+                        val message = LxIncomingDelta(delta) {
+                            if (!webSocket.send(encodeLxFrame(success(name, JsonNull)))) {
+                                throw LxSyncException("无法确认收到的歌单变化。")
+                            }
+                        }
+                        if (events.trySend(message).isFailure) throw LxSyncException("同步更新队列已满，需要重新连接。")
+                        // Acknowledge after the consumer has applied this action in Room.
+                        return
+                    }
                     changed.set(true)
                     JsonNull
                 }
@@ -233,11 +254,7 @@ internal class LxSyncConnection : WebSocketListener(), AutoCloseable {
                     return
                 }
             }
-            if (!webSocket.send(encodeLxFrame(buildJsonObject {
-                    put("name", name)
-                    put("error", JsonNull)
-                    put("data", result)
-                }))) throw LxSyncException("同步连接已关闭。")
+            if (!webSocket.send(encodeLxFrame(success(name, result)))) throw LxSyncException("同步连接已关闭。")
             if (operation == "finished") {
                 if (featureAccepted && listFinished) ready.complete(Unit)
                 else ready.completeExceptionally(LxSyncException("服务器没有完成歌单协议协商。"))
@@ -252,23 +269,21 @@ internal class LxSyncConnection : WebSocketListener(), AutoCloseable {
         if (!ready.isCompleted || needsRefresh) throw LxSyncException("歌单可能已更新，请重新预览。")
         if (tracks.isEmpty()) return
         require(tracks.size <= 200)
+        sendDelta(lxTrackAdd(listId, tracks.map(::requireObject), prepend = false))
+    }
+
+    suspend fun sendDelta(action: JsonObject) {
+        if (!ready.isCompleted || ended.get()) throw LxSyncException("同步连接已断开。")
         val name = "onListSyncAction__" + UUID.randomUUID()
         val ack = CompletableDeferred<Unit>()
         pending[name] = ack
         val body = buildJsonObject {
             put("name", name)
             put("path", JsonArray(listOf(JsonPrimitive("onListSyncAction"))))
-            put("data", JsonArray(listOf(buildJsonObject {
-                put("action", "list_music_add")
-                put("data", buildJsonObject {
-                    put("id", listId)
-                    put("musicInfos", tracks)
-                    put("addMusicLocationType", "bottom")
-                })
-            })))
+            put("data", JsonArray(listOf(action)))
         }
         try {
-            if (!socket.send(encodeLxFrame(body))) throw LxSyncException("同步连接已断开，请刷新后核对。")
+            if (!socket.send(encodeLxFrame(body))) throw LxSyncException("同步连接已断开。")
             withTimeout(18_000) { ack.await() }
         } finally {
             pending.remove(name)
@@ -292,11 +307,16 @@ internal class LxSyncConnection : WebSocketListener(), AutoCloseable {
         ready.completeExceptionally(error)
         pending.values.forEach { it.completeExceptionally(error) }
         pending.clear()
+        events.close(error)
     }
 
     override fun close() {
         end("同步连接已关闭。")
         if (::socket.isInitialized && !socket.close(1000, null)) socket.cancel()
+    }
+
+    private fun success(name: String, value: JsonElement) = buildJsonObject {
+        put("name", name); put("error", JsonNull); put("data", value)
     }
 
     private fun failure(name: String) = buildJsonObject {

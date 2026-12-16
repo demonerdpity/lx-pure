@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -92,7 +93,8 @@ fun CollectionDetailScreen(
     onTrackMore: (Track) -> Unit,
     onScanLocal: (() -> Unit)? = null,
     onClearAction: (() -> Unit)? = null,
-    onDeletePlaylist: (() -> Unit)? = null
+    onDeletePlaylist: (() -> Unit)? = null,
+    onEditPlaylist: (() -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
     val focusManager = LocalFocusManager.current
@@ -163,6 +165,11 @@ fun CollectionDetailScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = lxColors.textSecondary
                 )
+            }
+            if (onEditPlaylist != null) {
+                IconButton(onClick = onEditPlaylist) {
+                    Icon(Icons.Rounded.Edit, contentDescription = "编辑歌单", tint = lxColors.textPrimary)
+                }
             }
             if (showScanAction && onScanLocal != null) {
                 IconButton(onClick = onScanLocal) {

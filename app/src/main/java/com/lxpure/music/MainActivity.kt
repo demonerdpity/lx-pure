@@ -44,6 +44,8 @@ import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.SnackbarDuration
@@ -148,6 +150,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as LxPureApp).container.lxAutoSync.foreground(true)
+    }
+
     override fun onPause() {
         super.onPause()
         (application as? LxPureApp)?.container?.playerController?.persistSnapshotAsync()
@@ -155,7 +162,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        (application as? LxPureApp)?.container?.playerController?.persistSnapshotNow()
+        (application as? LxPureApp)?.container?.let {
+            it.lxAutoSync.foreground(false)
+            it.playerController.persistSnapshotNow()
+        }
     }
 }
 
@@ -774,6 +784,40 @@ private fun LxPureRoot(container: AppContainer) {
                             )
                         }
 
+                        var editName by remember(topRoute.playlistId) { mutableStateOf<String?>(null) }
+                        editName?.let { name ->
+                            AlertDialog(
+                                onDismissRequest = { editName = null },
+                                title = { Text("编辑歌单") },
+                                text = {
+                                    Column {
+                                        OutlinedTextField(value = name, onValueChange = { editName = it },
+                                            label = { Text("歌单名称") }, singleLine = true)
+                                        Row {
+                                            listOf(-1 to "上移歌单", 1 to "下移歌单").forEach { (direction, label) ->
+                                                TextButton(onClick = {
+                                                    scope.launch {
+                                                        val moved = container.libraryRepository.moveSyncedPlaylist(topRoute.playlistId, direction)
+                                                        showToast(if (moved) "已调整歌单顺序" else "当前不能再移动这张同步歌单")
+                                                    }
+                                                }) { Text(label) }
+                                            }
+                                        }
+                                    }
+                                },
+                                confirmButton = {
+                                    TextButton(enabled = name.isNotBlank(), onClick = {
+                                        editName = null
+                                        scope.launch {
+                                            val ok = container.libraryRepository.renamePlaylist(topRoute.playlistId, name)
+                                            showToast(if (ok) "已保存歌单名称" else "内置歌单不可改名")
+                                        }
+                                    }) { Text("保存") }
+                                },
+                                dismissButton = { TextButton(onClick = { editName = null }) { Text("取消") } }
+                            )
+                        }
+
                         CollectionDetailScreen(
                             title = plName,
                             subtitle = "${plTracks.size} 首歌曲",
@@ -790,12 +834,15 @@ private fun LxPureRoot(container: AppContainer) {
                             onPlayAll = { container.playerController.playTracks(plTracks, 0, plSource) },
                             onPlayTrackAt = { idx -> container.playerController.playTracks(plTracks, idx, plSource) },
                             onTrackMore = { actionSheetTrack = it },
+                            onEditPlaylist = { editName = plName },
                             onDeletePlaylist = {
                                 val deletedId = topRoute.playlistId
                                 scope.launch {
-                                    container.libraryRepository.deletePlaylist(deletedId)
-                                    backStack.removeAll { it is SubRoute.UserPlaylistDetail && it.playlistId == deletedId }
-                                    showToast("已删除歌单")
+                                    val deleted = container.libraryRepository.deletePlaylist(deletedId)
+                                    if (deleted) {
+                                        backStack.removeAll { it is SubRoute.UserPlaylistDetail && it.playlistId == deletedId }
+                                    }
+                                    showToast(if (deleted) "已删除歌单" else "不能删除内置歌单或歌单已不存在")
                                 }
                             }
                         )
@@ -932,8 +979,7 @@ private fun LxPureRoot(container: AppContainer) {
                             }
                         },
                         onCheckUpdate = { container.appUpdateManager.checkForUpdate(manual = true) },
-                        libraryRepository = container.libraryRepository,
-                        localFavorites = favorites
+                        lxAutoSync = container.lxAutoSync
                     )
 
                     SubRoute.SourceManager -> SourceManagerScreen(
@@ -1150,6 +1196,14 @@ private fun LxPureRoot(container: AppContainer) {
                 },
                 onAddToPlaylist = { addToPlaylistTrack = track },
                 onDownload = { triggerTrackDownload(track) },
+                onMoveWithinPlaylist = activeUserPlaylist?.let { playlist ->
+                    { direction ->
+                        scope.launch {
+                            val moved = container.libraryRepository.movePlaylistTrack(playlist.id, track.id, direction)
+                            if (!moved) showToast("这首歌已在边缘位置")
+                        }
+                    }
+                },
                 onRemoveFromPlaylist = activeUserPlaylist?.let { playlist ->
                     {
                         scope.launch {

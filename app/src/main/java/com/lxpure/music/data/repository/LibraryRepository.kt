@@ -1,6 +1,7 @@
 package com.lxpure.music.data.repository
 
 import androidx.room.withTransaction
+import com.lxpure.music.core.sync.LxRoomSyncStore
 import com.lxpure.music.data.local.AppDatabase
 import com.lxpure.music.data.local.FavoriteEntity
 import com.lxpure.music.data.local.HistoryEntity
@@ -35,6 +36,7 @@ data class AddTracksResult(
 )
 
 class LibraryRepository(private val db: AppDatabase) {
+    internal val syncStore = LxRoomSyncStore(db)
 
     companion object {
         const val MAX_TOTAL_PLAYLISTS = LibraryLimits.MAX_TOTAL_PLAYLISTS
@@ -158,9 +160,11 @@ class LibraryRepository(private val db: AppDatabase) {
             val exists = db.favoriteDao().isFavorite(track.id)
             if (exists) {
                 db.favoriteDao().delete(track.id)
+                syncStore.onFavorite(track, added = false)
                 false
             } else {
                 db.favoriteDao().upsert(FavoriteEntity.fromTrack(track))
+                syncStore.onFavorite(track, added = true)
                 true
             }
         }
@@ -213,6 +217,7 @@ class LibraryRepository(private val db: AppDatabase) {
             } else {
                 AddTracksResult(0, 0, 0)
             }
+            syncStore.onPlaylistCreated(id)
             CreatePlaylistResult.Created(
                 playlistId = id,
                 addedTrackCount = addRes.addedCount,
@@ -265,6 +270,7 @@ class LibraryRepository(private val db: AppDatabase) {
             entities.chunked(500).forEach { batch ->
                 db.playlistDao().insertTracks(batch)
             }
+            syncStore.onTracksAdded(playlistId, uniqueNew, prepend)
             if (playlist.coverUrl.isNullOrBlank()) {
                 val cover = uniqueNew.firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl
                 if (cover != null) {
@@ -282,15 +288,49 @@ class LibraryRepository(private val db: AppDatabase) {
     fun observePlaylistIdsForTrack(trackId: String): Flow<Set<Long>> =
         db.playlistDao().observePlaylistIdsContainingTrack(trackId).map { it.toSet() }
 
-    suspend fun removeTrackFromPlaylist(playlistId: Long, trackId: String) {
+    suspend fun removeTrackFromPlaylist(playlistId: Long, trackId: String) = db.withTransaction {
+        val row = db.playlistDao().getTrackOnce(playlistId, trackId) ?: return@withTransaction
         db.playlistDao().removeTrack(playlistId, trackId)
+        row.toTrackOrNull()?.let { syncStore.onTrackRemoved(playlistId, it) }
     }
 
-    suspend fun deletePlaylist(playlistId: Long) = withContext(Dispatchers.IO) {
-        db.withTransaction {
-            db.playlistDao().clearPlaylistTracks(playlistId)
-            db.playlistDao().deletePlaylist(playlistId)
+    suspend fun deletePlaylist(playlistId: Long): Boolean = db.withTransaction {
+        val playlist = db.playlistDao().getById(playlistId) ?: return@withTransaction false
+        if (!syncStore.canChangePlaylist(playlistId)) return@withTransaction false
+        syncStore.onDelete(playlist)
+        db.playlistDao().deletePlaylist(playlistId)
+        true
+    }
+
+    suspend fun renamePlaylist(playlistId: Long, rawName: String): Boolean = db.withTransaction {
+        val playlist = db.playlistDao().getById(playlistId) ?: return@withTransaction false
+        if (!syncStore.canChangePlaylist(playlistId)) return@withTransaction false
+        val name = normalizePlaylistName(rawName)
+        if (playlist.name != name) {
+            syncStore.onRename(playlist, name)
+            db.playlistDao().rename(playlistId, name)
         }
+        true
+    }
+
+    suspend fun moveSyncedPlaylist(playlistId: Long, offset: Int): Boolean =
+        syncStore.movePlaylist(playlistId, offset)
+
+    suspend fun movePlaylistTrack(playlistId: Long, trackId: String, offset: Int): Boolean = db.withTransaction {
+        val rows = db.playlistDao().getTracksOnce(playlistId)
+        val from = rows.indexOfFirst { it.trackId == trackId }
+        val to = from + offset
+        if (from !in rows.indices || to !in rows.indices) return@withTransaction false
+        val moved = rows[from].toTrackOrNull() ?: return@withTransaction false
+        syncStore.onTrackMove(playlistId, rows.mapNotNull { it.toTrackOrNull() }, moved, to)
+        // Rewrite positions only; preserve song payload and original times.
+        val reordered = rows.toMutableList().also { it.add(to, it.removeAt(from)) }
+        val start = minOf(from, to)
+        val end = maxOf(from, to)
+        reordered.subList(start, end + 1).mapIndexed { index, row ->
+            row.copy(position = rows[start + index].position)
+        }.chunked(250).forEach { db.playlistDao().insertTracks(it) }
+        true
     }
 
     suspend fun getPlaylistMeta(playlistId: Long): PlaylistEntity? = db.playlistDao().getById(playlistId)

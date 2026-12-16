@@ -40,6 +40,8 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
@@ -716,7 +718,8 @@ fun TrackActionSheet(
     onToggleFavorite: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onDownload: () -> Unit,
-    onRemoveFromPlaylist: (() -> Unit)? = null
+    onRemoveFromPlaylist: (() -> Unit)? = null,
+    onMoveWithinPlaylist: ((Int) -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
     ModalBottomSheet(
@@ -776,6 +779,10 @@ fun TrackActionSheet(
                 SheetActionRow(Icons.Rounded.Download, "离线下载") {
                     onDownload(); onDismiss()
                 }
+            }
+            if (onMoveWithinPlaylist != null) {
+                SheetActionRow(Icons.Rounded.KeyboardArrowUp, "在歌单中上移") { onMoveWithinPlaylist(-1); onDismiss() }
+                SheetActionRow(Icons.Rounded.KeyboardArrowDown, "在歌单中下移") { onMoveWithinPlaylist(1); onDismiss() }
             }
             if (onRemoveFromPlaylist != null) {
                 SheetActionRow(

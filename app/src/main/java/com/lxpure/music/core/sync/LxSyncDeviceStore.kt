@@ -18,7 +18,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 internal class LxSyncDeviceStore(context: Context) {
-    private val file = AtomicFile(File(context.noBackupFilesDir, "lx_sync_device.v1"))
+    // Do not auto-enable syncing when upgrading a build whose pairing was read/copy only.
+    private val file = AtomicFile(File(context.noBackupFilesDir, "lx_sync_auto_device.v1"))
 
     suspend fun load(): LxSyncDevice? = withContext(Dispatchers.IO) {
         if (!file.baseFile.exists()) return@withContext null
@@ -77,7 +78,7 @@ internal class LxSyncDeviceStore(context: Context) {
 
     companion object {
         private const val STORE = "AndroidKeyStore"
-        private const val KEY_ALIAS = "lx-pure-local-sync-device-v1"
+        private const val KEY_ALIAS = "lx-pure-auto-sync-device-v1"
         private const val TRANSFORM = "AES/GCM/NoPadding"
         private fun keystore() = KeyStore.getInstance(STORE).apply { load(null) }
     }

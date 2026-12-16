@@ -1,6 +1,7 @@
 package com.lxpure.music.data.local
 
 import android.util.Log
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -46,7 +47,9 @@ data class PlaylistEntity(
     val coverUrl: String? = null,
     val description: String = "",
     val sourceUrl: String? = null,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val syncOrder: Int? = null,
+    @ColumnInfo(defaultValue = "0") val syncProtected: Boolean = false
 )
 
 @Entity(

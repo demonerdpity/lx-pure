@@ -10,8 +10,17 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface FavoriteDao {
-    @Query("SELECT * FROM favorites ORDER BY addedAt DESC")
+    @Query("SELECT * FROM favorites ORDER BY addedAt DESC, trackId")
     fun observeAll(): Flow<List<FavoriteEntity>>
+
+    @Query("SELECT * FROM favorites ORDER BY addedAt DESC, trackId")
+    suspend fun allOnce(): List<FavoriteEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putAll(rows: List<FavoriteEntity>)
+
+    @Query("DELETE FROM favorites WHERE trackId IN (:ids)")
+    suspend fun deleteIds(ids: List<String>)
 
     @Query("SELECT trackId FROM favorites")
     fun observeIds(): Flow<List<String>>
@@ -28,7 +37,7 @@ interface FavoriteDao {
 
 @Dao
 interface PlaylistDao {
-    @Query("SELECT * FROM playlists ORDER BY createdAt DESC")
+    @Query("SELECT * FROM playlists ORDER BY syncOrder IS NULL, syncOrder ASC, createdAt DESC, id DESC")
     fun observePlaylists(): Flow<List<PlaylistEntity>>
 
     @Query(
@@ -37,10 +46,22 @@ interface PlaylistDao {
         FROM playlists p
         LEFT JOIN playlist_tracks pt ON p.id = pt.playlistId
         GROUP BY p.id
-        ORDER BY p.createdAt DESC
+        ORDER BY p.syncOrder IS NULL, p.syncOrder ASC, p.createdAt DESC, p.id DESC
         """
     )
     fun observePlaylistsWithCounts(): Flow<List<PlaylistWithCountRow>>
+
+    @Query("SELECT * FROM playlists ORDER BY syncOrder IS NULL, syncOrder ASC, createdAt DESC, id DESC")
+    suspend fun allOnce(): List<PlaylistEntity>
+
+    @Query("UPDATE playlists SET syncOrder = :position WHERE id = :id")
+    suspend fun setSyncOrder(id: Long, position: Int?)
+
+    @Query("UPDATE playlists SET syncProtected = 1 WHERE id = :playlistId")
+    suspend fun protectFromRepublishing(playlistId: Long)
+
+    @Query("UPDATE playlists SET name = :name WHERE id = :id")
+    suspend fun rename(id: Long, name: String)
 
     @Query("SELECT * FROM playlists WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): PlaylistEntity?
@@ -62,6 +83,9 @@ interface PlaylistDao {
 
     @Query("SELECT * FROM playlist_tracks WHERE playlistId = :playlistId ORDER BY position ASC, addedAt DESC")
     suspend fun getTracksOnce(playlistId: Long): List<PlaylistTrackEntity>
+
+    @Query("SELECT * FROM playlist_tracks WHERE playlistId = :playlistId AND trackId = :trackId LIMIT 1")
+    suspend fun getTrackOnce(playlistId: Long, trackId: String): PlaylistTrackEntity?
 
     @Query("SELECT trackId FROM playlist_tracks WHERE playlistId = :playlistId")
     suspend fun getTrackIdsOnce(playlistId: Long): List<String>
