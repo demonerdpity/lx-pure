@@ -14,6 +14,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
+import android.os.Process
 import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.File
@@ -30,10 +31,18 @@ import kotlin.math.roundToInt
 
 private const val STEREO_F32_BYTES = 8
 private const val MONO_F32_BYTES = 4
+private const val PLAYBACK_CHUNK_FRAMES = 1024
 
 private fun pcm16Sample(value: Float): Short {
     val safe = if (value.isFinite()) value else 0f
-    return (safe.coerceIn(-1f, 1f) * 32767f).roundToInt().toShort()
+    val absVal = kotlin.math.abs(safe)
+    val limited = if (absVal <= 0.90f) {
+        safe
+    } else {
+        val sign = if (safe < 0f) -1f else 1f
+        sign * (0.90f + 0.10f * kotlin.math.tanh(((absVal - 0.90f) / 0.10f).toDouble()).toFloat())
+    }
+    return (limited.coerceIn(-1f, 1f) * 32767f).roundToInt().toShort()
 }
 
 private fun readRaf(raf: RandomAccessFile, bytes: ByteArray, length: Int) {
@@ -45,13 +54,59 @@ private fun readRaf(raf: RandomAccessFile, bytes: ByteArray, length: Int) {
     }
 }
 
-private fun createLowLatencyTrack(sampleRate: Int): AudioTrack {
+private class BufferedRandomAccessReader(
+    private val raf: RandomAccessFile,
+    bufSize: Int = 64 * 1024,
+) : Closeable {
+    private val buffer = ByteArray(bufSize)
+    private var bufferStart = -1L
+    private var bufferLength = 0
+
+    val length: Long
+        get() = raf.length()
+
+    private fun ensureWindow(offset: Long) {
+        if (offset >= bufferStart && offset < bufferStart + bufferLength) return
+        raf.seek(offset)
+        val n = raf.read(buffer, 0, buffer.size)
+        bufferStart = offset
+        bufferLength = if (n > 0) n else 0
+    }
+
+    fun readFully(offset: Long, out: ByteArray, length: Int) {
+        var dst = 0
+        var pos = offset
+        while (dst < length) {
+            ensureWindow(pos)
+            val available = (bufferStart + bufferLength - pos).toInt()
+            if (available <= 0) {
+                Arrays.fill(out, dst, length, 0)
+                return
+            }
+            val n = min(available, length - dst)
+            System.arraycopy(buffer, (pos - bufferStart).toInt(), out, dst, n)
+            dst += n
+            pos += n
+        }
+    }
+
+    override fun close() {
+        raf.close()
+    }
+}
+
+private fun createPlaybackTrack(sampleRate: Int, isBluetooth: Boolean): AudioTrack {
     val minBuffer = AudioTrack.getMinBufferSize(
         sampleRate,
         AudioFormat.CHANNEL_OUT_STEREO,
         AudioFormat.ENCODING_PCM_16BIT,
     ).coerceAtLeast(4096)
-    val bufferBytes = maxOf(minBuffer, sampleRate * 4 / 10)
+    val raw = if (isBluetooth) {
+        maxOf(minBuffer * 3, sampleRate * 4 * 260 / 1000)
+    } else {
+        maxOf(minBuffer * 2, sampleRate * 4 * 160 / 1000)
+    }
+    val bufferBytes = ((raw + 3) / 4) * 4
     val track = AudioTrack.Builder()
         .setAudioAttributes(
             AudioAttributes.Builder()
@@ -68,7 +123,7 @@ private fun createLowLatencyTrack(sampleRate: Int): AudioTrack {
         )
         .setBufferSizeInBytes(bufferBytes)
         .setTransferMode(AudioTrack.MODE_STREAM)
-        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
         .build()
     if (track.state != AudioTrack.STATE_INITIALIZED) {
         runCatching { track.release() }
@@ -543,6 +598,7 @@ class AndroidKaraokeSession(
             if (!playing) return
             playing = false
             runCatching { audioTrack?.pause() }
+            runCatching { audioTrack?.flush() }
         }
     }
 
@@ -569,6 +625,8 @@ class AndroidKaraokeSession(
             released = true
             playing = false
             runCatching { audioTrack?.pause() }
+            runCatching { audioTrack?.flush() }
+            runCatching { audioTrack?.stop() }
             runCatching { audioRecord?.stop() }
         }
         pumpThread?.let { thread -> if (thread !== Thread.currentThread()) runCatching { thread.join(1500) } }
@@ -588,7 +646,7 @@ class AndroidKaraokeSession(
     @SuppressLint("MissingPermission")
     private fun ensurePreparedLocked() {
         if (audioTrack != null) return
-        val track = createLowLatencyTrack(sampleRate)
+        val track = createPlaybackTrack(sampleRate, isBluetooth = activeDevice.isBluetooth)
         playbackBufferMs = track.bufferSizeInFrames.toLong() * 1000L / sampleRate + 60L
         val minRecBuffer = AudioRecord.getMinBufferSize(
             sampleRate,
@@ -649,9 +707,10 @@ class AndroidKaraokeSession(
     }
 
     private fun pumpLoop() {
-        val pendingShorts = ShortArray(PCM_CHUNK_FRAMES * 2)
-        val accBytes = ByteArray(PCM_CHUNK_FRAMES * STEREO_F32_BYTES)
-        val vocBytes = ByteArray(PCM_CHUNK_FRAMES * STEREO_F32_BYTES)
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+        val pendingShorts = ShortArray(PLAYBACK_CHUNK_FRAMES * 2)
+        val accBytes = ByteArray(PLAYBACK_CHUNK_FRAMES * STEREO_F32_BYTES)
+        val vocBytes = ByteArray(PLAYBACK_CHUNK_FRAMES * STEREO_F32_BYTES)
         val accBuffer = ByteBuffer.wrap(accBytes).order(ByteOrder.LITTLE_ENDIAN)
         val vocBuffer = ByteBuffer.wrap(vocBytes).order(ByteOrder.LITTLE_ENDIAN)
         var pendingFrames = 0
@@ -659,18 +718,18 @@ class AndroidKaraokeSession(
         var lastGen = seekGeneration
         var endDrainUntilNs = 0L
         val accRaf = try {
-            RandomAccessFile(accPcmFile, "r")
+            BufferedRandomAccessReader(RandomAccessFile(accPcmFile, "r"))
         } catch (_: Throwable) {
             return
         }
         val vocRaf = try {
-            RandomAccessFile(origVocalPcmFile, "r")
+            BufferedRandomAccessReader(RandomAccessFile(origVocalPcmFile, "r"))
         } catch (_: Throwable) {
             runCatching { accRaf.close() }
             return
         }
         try {
-            val vocFileLength = vocRaf.length()
+            val vocFileLength = vocRaf.length
             while (true) {
                 var active: Boolean
                 var gen: Int
@@ -715,17 +774,15 @@ class AndroidKaraokeSession(
                         endDrainUntilNs = System.nanoTime() + playbackBufferMs * 1_000_000L
                         continue
                     }
-                    val frames = min(PCM_CHUNK_FRAMES.toLong(), totalFrames - target).toInt()
+                    val frames = min(PLAYBACK_CHUNK_FRAMES.toLong(), totalFrames - target).toInt()
                     val wantedBytes = frames * STEREO_F32_BYTES
                     Arrays.fill(accBytes, 0, wantedBytes, 0)
                     Arrays.fill(vocBytes, 0, wantedBytes, 0)
-                    accRaf.seek(target * STEREO_F32_BYTES)
-                    readRaf(accRaf, accBytes, wantedBytes)
+                    accRaf.readFully(target * STEREO_F32_BYTES, accBytes, wantedBytes)
                     val vocStartByte = target * STEREO_F32_BYTES
                     if (vocStartByte < vocFileLength) {
-                        vocRaf.seek(vocStartByte)
                         val toRead = min(wantedBytes.toLong(), vocFileLength - vocStartByte).toInt()
-                        readRaf(vocRaf, vocBytes, toRead)
+                        vocRaf.readFully(vocStartByte, vocBytes, toRead)
                     }
                     val gainAcc = accGain
                     val gainOrig = origVocalGain
@@ -740,30 +797,30 @@ class AndroidKaraokeSession(
                     pendingFrames = frames
                     pendingOffsetShorts = 0
                 }
-                var progressed = false
-                synchronized(stateLock) {
-                    if (!released && playing && seekGeneration == lastGen) {
-                        val track = audioTrack
-                        val remaining = pendingFrames * 2 - pendingOffsetShorts
-                        if (track != null && remaining > 0) {
-                            val written = track.write(
-                                pendingShorts,
-                                pendingOffsetShorts,
-                                remaining,
-                                AudioTrack.WRITE_NON_BLOCKING,
-                            )
-                            if (written > 0) {
-                                val writtenFrames = written / 2
-                                if (writtenFrames > 0) {
-                                    pendingOffsetShorts += writtenFrames * 2
-                                    positionFrames.addAndGet(writtenFrames.toLong())
-                                    progressed = true
-                                }
+                val track = synchronized(stateLock) {
+                    if (released || !playing || seekGeneration != lastGen) null else audioTrack
+                } ?: continue
+                val remaining = pendingFrames * 2 - pendingOffsetShorts
+                if (remaining <= 0) continue
+                val written = track.write(
+                    pendingShorts,
+                    pendingOffsetShorts,
+                    remaining,
+                    AudioTrack.WRITE_BLOCKING,
+                )
+                if (written > 0) {
+                    val writtenFrames = written / 2
+                    if (writtenFrames > 0) {
+                        pendingOffsetShorts += writtenFrames * 2
+                        synchronized(stateLock) {
+                            if (seekGeneration == lastGen) {
+                                positionFrames.addAndGet(writtenFrames.toLong())
                             }
                         }
                     }
+                } else {
+                    Thread.sleep(4)
                 }
-                if (!progressed) Thread.sleep(4)
             }
         } catch (_: Throwable) {
             // Playback errors stop the pump; resources are released in close().
@@ -774,6 +831,7 @@ class AndroidKaraokeSession(
     }
 
     private fun recordLoop() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
         val record = audioRecord ?: return
         val detector = YinPitchDetector(sampleRate, PITCH_FRAME_SIZE)
         val ring = FloatArray(PITCH_FRAME_SIZE)
@@ -788,11 +846,22 @@ class AndroidKaraokeSession(
         var recording = false
         var lastRecGen = -1
         var outRaf: RandomAccessFile? = null
+        val recWriteBuf = ByteArray(32 * 1024)
+        var recWritePos = 0
+        fun flushRecWriteBuf() {
+            val raf = outRaf ?: return
+            if (recWritePos > 0) {
+                raf.write(recWriteBuf, 0, recWritePos)
+                recWritePos = 0
+            }
+        }
         try {
             recOutPcmFile.absoluteFile.parentFile?.mkdirs()
-            outRaf = RandomAccessFile(recOutPcmFile, "rw").apply { setLength(0L) }
+            val raf = RandomAccessFile(recOutPcmFile, "rw").apply { setLength(0L) }
+            outRaf = raf
             while (!released) {
                 if (!playing) {
+                    flushRecWriteBuf()
                     if (recording) {
                         runCatching { record.stop() }
                         recording = false
@@ -802,10 +871,11 @@ class AndroidKaraokeSession(
                 }
                 val currentGen = seekGeneration
                 if (currentGen != lastRecGen) {
+                    flushRecWriteBuf()
                     lastRecGen = currentGen
                     val targetBytes = positionFrames.get().coerceAtLeast(0L) * MONO_F32_BYTES
-                    outRaf.seek(targetBytes)
-                    if (targetBytes == 0L) outRaf.setLength(0L)
+                    raf.seek(targetBytes)
+                    if (targetBytes == 0L) raf.setLength(0L)
                 }
                 if (!recording) {
                     val started = runCatching { record.startRecording() }.isSuccess
@@ -838,12 +908,16 @@ class AndroidKaraokeSession(
                         onPitchFrame?.let { callback -> runCatching { callback(midi) } }
                     }
                 }
-                outRaf.write(floatBytes, 0, read * MONO_F32_BYTES)
+                val byteCount = read * MONO_F32_BYTES
+                if (recWritePos + byteCount > recWriteBuf.size) flushRecWriteBuf()
+                System.arraycopy(floatBytes, 0, recWriteBuf, recWritePos, byteCount)
+                recWritePos += byteCount
             }
         } catch (_: Throwable) {
             // Recording errors leave whatever PCM was captured on disk.
         } finally {
             if (recording) runCatching { record.stop() }
+            runCatching { flushRecWriteBuf() }
             runCatching { outRaf?.fd?.sync() }
             runCatching { outRaf?.close() }
         }
@@ -911,7 +985,7 @@ class AndroidKaraokeReviewPlayer(
         synchronized(stateLock) {
             if (released || playing) return
             if (audioTrack == null) {
-                val track = createLowLatencyTrack(sampleRate)
+                val track = createPlaybackTrack(sampleRate, isBluetooth = true)
                 playbackBufferMs = track.bufferSizeInFrames.toLong() * 1000L / sampleRate + 60L
                 audioTrack = track
             }
@@ -936,6 +1010,7 @@ class AndroidKaraokeReviewPlayer(
             if (!playing) return
             playing = false
             runCatching { audioTrack?.pause() }
+            runCatching { audioTrack?.flush() }
         }
     }
 
@@ -961,6 +1036,8 @@ class AndroidKaraokeReviewPlayer(
             released = true
             playing = false
             runCatching { audioTrack?.pause() }
+            runCatching { audioTrack?.flush() }
+            runCatching { audioTrack?.stop() }
         }
         pumpThread?.let { thread -> if (thread !== Thread.currentThread()) runCatching { thread.join(1500) } }
         synchronized(stateLock) {
@@ -971,14 +1048,15 @@ class AndroidKaraokeReviewPlayer(
     }
 
     private fun pumpLoop() {
-        val pendingShorts = ShortArray(PCM_CHUNK_FRAMES * 2)
-        val accBytes = ByteArray(PCM_CHUNK_FRAMES * STEREO_F32_BYTES)
-        val recBytes = ByteArray(PCM_CHUNK_FRAMES * MONO_F32_BYTES)
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+        val pendingShorts = ShortArray(PLAYBACK_CHUNK_FRAMES * 2)
+        val accBytes = ByteArray(PLAYBACK_CHUNK_FRAMES * STEREO_F32_BYTES)
+        val recBytes = ByteArray(PLAYBACK_CHUNK_FRAMES * MONO_F32_BYTES)
         val accBuffer = ByteBuffer.wrap(accBytes).order(ByteOrder.LITTLE_ENDIAN)
         val recBuffer = ByteBuffer.wrap(recBytes).order(ByteOrder.LITTLE_ENDIAN)
-        val vocalIn = FloatArray(PCM_CHUNK_FRAMES)
-        val wetLeft = FloatArray(PCM_CHUNK_FRAMES)
-        val wetRight = FloatArray(PCM_CHUNK_FRAMES)
+        val vocalIn = FloatArray(PLAYBACK_CHUNK_FRAMES)
+        val wetLeft = FloatArray(PLAYBACK_CHUNK_FRAMES)
+        val wetRight = FloatArray(PLAYBACK_CHUNK_FRAMES)
         val reverb = FreeverbProcessor(sampleRate)
         var activeReverb: ReverbPreset? = null
         var pendingFrames = 0
@@ -986,7 +1064,7 @@ class AndroidKaraokeReviewPlayer(
         var lastGen = seekGeneration
         var endDrainUntilNs = 0L
         val accRaf = try {
-            RandomAccessFile(accPcmFile, "r")
+            BufferedRandomAccessReader(RandomAccessFile(accPcmFile, "r"))
         } catch (_: Throwable) {
             return
         }
@@ -1043,11 +1121,10 @@ class AndroidKaraokeReviewPlayer(
                         continue
                     }
                     val currentMix = mix
-                    val frames = min(PCM_CHUNK_FRAMES.toLong(), totalFrames - target).toInt()
+                    val frames = min(PLAYBACK_CHUNK_FRAMES.toLong(), totalFrames - target).toInt()
                     val wantedBytes = frames * STEREO_F32_BYTES
                     Arrays.fill(accBytes, 0, wantedBytes, 0)
-                    accRaf.seek(target * STEREO_F32_BYTES)
-                    readRaf(accRaf, accBytes, wantedBytes)
+                    accRaf.readFully(target * STEREO_F32_BYTES, accBytes, wantedBytes)
                     val offsetSamples = currentMix.offsetMs.toLong() * sampleRate / 1000L
                     readRecMonoFrames(
                         recRaf,
@@ -1072,30 +1149,30 @@ class AndroidKaraokeReviewPlayer(
                     pendingFrames = frames
                     pendingOffsetShorts = 0
                 }
-                var progressed = false
-                synchronized(stateLock) {
-                    if (!released && playing && seekGeneration == lastGen) {
-                        val track = audioTrack
-                        val remaining = pendingFrames * 2 - pendingOffsetShorts
-                        if (track != null && remaining > 0) {
-                            val written = track.write(
-                                pendingShorts,
-                                pendingOffsetShorts,
-                                remaining,
-                                AudioTrack.WRITE_NON_BLOCKING,
-                            )
-                            if (written > 0) {
-                                val writtenFrames = written / 2
-                                if (writtenFrames > 0) {
-                                    pendingOffsetShorts += writtenFrames * 2
-                                    positionFrames.addAndGet(writtenFrames.toLong())
-                                    progressed = true
-                                }
+                val track = synchronized(stateLock) {
+                    if (released || !playing || seekGeneration != lastGen) null else audioTrack
+                } ?: continue
+                val remaining = pendingFrames * 2 - pendingOffsetShorts
+                if (remaining <= 0) continue
+                val written = track.write(
+                    pendingShorts,
+                    pendingOffsetShorts,
+                    remaining,
+                    AudioTrack.WRITE_BLOCKING,
+                )
+                if (written > 0) {
+                    val writtenFrames = written / 2
+                    if (writtenFrames > 0) {
+                        pendingOffsetShorts += writtenFrames * 2
+                        synchronized(stateLock) {
+                            if (seekGeneration == lastGen) {
+                                positionFrames.addAndGet(writtenFrames.toLong())
                             }
                         }
                     }
+                } else {
+                    Thread.sleep(4)
                 }
-                if (!progressed) Thread.sleep(4)
             }
         } catch (_: Throwable) {
             // Playback errors stop the pump; resources are released in close().
@@ -1120,7 +1197,7 @@ fun runAcousticCalibration(context: Context, audioManager: AudioManager): Int? {
     var writer: Thread? = null
     return try {
         val device = AndroidLatencyDetector.detectActiveOutputDevice(audioManager)
-        val calibrationTrack = createLowLatencyTrack(sampleRate)
+        val calibrationTrack = createPlaybackTrack(sampleRate, isBluetooth = device.isBluetooth)
         track = calibrationTrack
         runCatching { calibrationTrack.setVolume(AudioTrack.getMaxVolume()) }
 
