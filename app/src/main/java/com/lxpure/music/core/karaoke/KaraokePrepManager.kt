@@ -75,21 +75,31 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
     private var generation = 0L
 
     @Synchronized
-    fun startOrReuse(track: Track, resolveAudio: suspend () -> File?) {
+    fun startOrReuse(
+        track: Track,
+        forceRegenerate: Boolean = false,
+        resolveAudio: suspend () -> File?,
+    ) {
         if (!karaokeStore.loadConfig().isConfigured) {
             _activeJob.value = null
             return
         }
         val songKey = karaokeSongKey(track.title, track.artist)
         val stemKey = karaokeStemKey(songKey, track.durationMs)
-        val current = _activeJob.value
-        val hasLocalAssets = current?.accPcmFile != null &&
-            current.vocPcmFile != null &&
-            current.pitchTrack != null
-        if (current != null && current.stemKey == stemKey && current.error == null &&
-            ((current.isReady && hasLocalAssets) || runningJob?.isActive == true)
-        ) {
-            return
+        if (forceRegenerate) {
+            runningJob?.cancel()
+            runningJob = null
+            karaokeStore.deleteStemCache(stemKey)
+        } else {
+            val current = _activeJob.value
+            val hasLocalAssets = current?.accPcmFile != null &&
+                current.vocPcmFile != null &&
+                current.pitchTrack != null
+            if (current != null && current.stemKey == stemKey && current.error == null &&
+                ((current.isReady && hasLocalAssets) || runningJob?.isActive == true)
+            ) {
+                return
+            }
         }
         // Take over from the background playlist queue so queue and foreground never write the same cache concurrently.
         val queueIterator = pendingQueue.iterator()
@@ -159,6 +169,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                         songKey = songKey,
                         stemKey = stemKey,
                         resolveAudio = resolveAudio,
+                        forceRegenerate = forceRegenerate,
                         publish = { transform -> publish(transform) },
                         update = { progress, step -> update(progress, step) },
                     )
@@ -459,6 +470,9 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
             pitchFile.isFile && pitchFile.length() > 0L
     }
 
+    /** Returns true when a complete cloud AI stem cache exists locally for [stemKey]. */
+    fun hasValidLocalAiCache(stemKey: String): Boolean = hasLocalStemCache(stemKey)
+
     @Synchronized
     private fun enqueueForPrep(songKey: String, resolveAudio: suspend (Track) -> File?) {
         val status = _queueStatuses.value[songKey]?.status
@@ -593,8 +607,13 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                 null
             }
             if (cachedPitch != null) {
+                val effectivePitch = if (cachedPitch.version < 2) {
+                    upgradeLegacyPitchTrack(karaokeStore.loadConfig(), stemKey, pitchFile, cachedPitch)
+                } else {
+                    cachedPitch
+                }
                 cacheDir.setLastModified(System.currentTimeMillis())
-                finishQueueItemLocal(item, track, currentJob, accFile, vocFile, cachedPitch)
+                finishQueueItemLocal(item, track, currentJob, accFile, vocFile, effectivePitch)
                 return
             }
 
@@ -735,6 +754,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         songKey: String,
         stemKey: String,
         resolveAudio: suspend () -> File?,
+        forceRegenerate: Boolean = false,
         publish: ((KaraokePrepJobState) -> KaraokePrepJobState) -> Unit,
         update: (Float, String) -> Unit,
     ): PreparedStemsResult {
@@ -744,8 +764,9 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         val vocFile = File(cacheDir, "voc.f32")
         val pitchFile = File(cacheDir, "pitch.json")
         val sourceMarker = File(cacheDir, "source.txt")
+        val config = karaokeStore.loadConfig()
 
-        if (accFile.isFile && accFile.length() > 0L &&
+        if (!forceRegenerate && accFile.isFile && accFile.length() > 0L &&
             vocFile.isFile && vocFile.length() > 0L &&
             pitchFile.isFile && pitchFile.length() > 0L
         ) {
@@ -757,8 +778,13 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                     json.decodeFromString<PitchTrack>(pitchFile.readText(Charsets.UTF_8))
                 }.getOrNull()
                 if (cachedPitch != null) {
+                    val effectivePitch = if (cachedPitch.version < 2) {
+                        upgradeLegacyPitchTrack(config, stemKey, pitchFile, cachedPitch)
+                    } else {
+                        cachedPitch
+                    }
                     cacheDir.setLastModified(System.currentTimeMillis())
-                    return PreparedStemsResult(accFile, vocFile, cachedPitch, isCloud = true, isLocalFallback = false)
+                    return PreparedStemsResult(accFile, vocFile, effectivePitch, isCloud = true, isLocalFallback = false)
                 }
             }
         }
@@ -776,14 +802,13 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
             return file
         }
 
-        val config = karaokeStore.loadConfig()
         if (!config.isConfigured) {
             throw IllegalStateException("请先在「设置 → K 歌服务」配置服务端地址与访问令牌")
         }
         val cloudResult = runCatching {
-            update(0.14f, "正在查询云端 AI 伴奏…")
-            val check = serverClient.checkStem(config, stemKey).getOrThrow()
-            if (!check.ready) {
+            update(0.14f, if (forceRegenerate) "正在重新生成云端 AI 伴奏…" else "正在查询云端 AI 伴奏…")
+            val needsPrepare = forceRegenerate || !serverClient.checkStem(config, stemKey).getOrThrow().ready
+            if (needsPrepare) {
                 val audioFile = requireAudioFile()
                 update(0.24f, "正在上传音频至云端 AI 分离人声…")
                 val durationSec = (track.durationMs / 1000L).toInt().coerceAtLeast(1)
@@ -793,6 +818,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                     songKey = songKey,
                     durationSec = durationSec,
                     audioFile = audioFile,
+                    force = forceRegenerate,
                 ).getOrThrow()
 
                 var pollCount = 0
@@ -873,6 +899,39 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         val cloudError = cloudResult.exceptionOrNull()
         if (cloudError is CancellationException) throw cloudError
         throw cloudError ?: IllegalStateException("云端 AI 分离失败")
+    }
+
+    /**
+     * Upgrades a cached legacy v1 pitch track: re-downloads a fresh v2 pitch.json when
+     * the server is configured, otherwise smooths the cached bars locally and rewrites it.
+     */
+    private fun upgradeLegacyPitchTrack(
+        config: KaraokeServerConfig,
+        stemKey: String,
+        pitchFile: File,
+        cachedPitch: PitchTrack,
+    ): PitchTrack {
+        val pitchTmp = File(pitchFile.parentFile, "pitch.json.tmp")
+        if (config.isConfigured) {
+            val downloaded = runCatching {
+                serverClient.downloadStemAsset(config, stemKey, "pitch.json", pitchTmp).getOrThrow()
+                val parsed = json.decodeFromString<PitchTrack>(pitchTmp.readText(Charsets.UTF_8))
+                if (parsed.version >= 2) {
+                    replaceFileAtomically(pitchTmp, pitchFile)
+                    parsed
+                } else {
+                    null
+                }
+            }.getOrNull()
+            runCatching { pitchTmp.delete() }
+            if (downloaded != null) return downloaded
+        }
+        val smoothed = smoothPitchTrack(cachedPitch)
+        runCatching {
+            pitchTmp.writeText(json.encodeToString(smoothed), Charsets.UTF_8)
+            replaceFileAtomically(pitchTmp, pitchFile)
+        }.onFailure { runCatching { pitchTmp.delete() } }
+        return smoothed
     }
 
     private companion object {

@@ -22,6 +22,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,11 +32,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -57,6 +62,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -120,6 +126,7 @@ import com.lxpure.music.core.karaoke.encodePcmMixToM4a
 import com.lxpure.music.core.karaoke.karaokeSongKey
 import com.lxpure.music.core.karaoke.karaokeStemKey
 import com.lxpure.music.core.karaoke.runAcousticCalibration
+import com.lxpure.music.core.karaoke.separateMidSidePcmFiles
 import com.lxpure.music.core.player.AmbientPalette
 import com.lxpure.music.domain.model.LyricLine
 import com.lxpure.music.domain.model.ParsedLyrics
@@ -143,6 +150,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 enum class KaraokeStage { PREPARE, SINGING, REVIEW }
+
+enum class MobileKaraokeMode { LOCAL_FAST, AI_FULL }
 
 private enum class StemSource { CLOUD, LOCAL }
 
@@ -179,6 +188,7 @@ fun MobileKaraokeScreen(
     resolveLyrics: (suspend () -> ParsedLyrics)? = null,
     onShareAudioFile: (File) -> Unit,
     onClose: () -> Unit,
+    onOpenSettings: () -> Unit = {},
     prepManager: KaraokePrepManager? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -205,8 +215,31 @@ fun MobileKaraokeScreen(
     val initialPrepJob = remember(stemKey) {
         prepManager?.activeJob?.value?.takeIf { it.stemKey == stemKey && it.error == null }
     }
-    var prepareProgress by remember { mutableFloatStateOf(initialPrepJob?.progress?.coerceIn(0f, 1f) ?: 0.05f) }
-    var prepareStep by remember { mutableStateOf(initialPrepJob?.step ?: "正在初始化 K 歌环境…") }
+    val hasInitialAiCache = remember(stemKey) {
+        prepManager?.hasValidLocalAiCache(stemKey) == true
+    }
+    val autoReuseAiOnOpen = initialPrepJob != null || hasInitialAiCache
+    var selectedMode by remember(stemKey) {
+        mutableStateOf(
+            if (autoReuseAiOnOpen || karaokeStore.loadConfig().isConfigured) {
+                MobileKaraokeMode.AI_FULL
+            } else {
+                MobileKaraokeMode.LOCAL_FAST
+            }
+        )
+    }
+    var hasStartedPrep by remember(stemKey) { mutableStateOf(autoReuseAiOnOpen) }
+    var isFastPreparing by remember(stemKey) { mutableStateOf(false) }
+    var fastTempDir by remember(stemKey) { mutableStateOf<File?>(null) }
+    var showKaraokeConfigDialog by remember { mutableStateOf(false) }
+    var rerecordBanner by remember { mutableStateOf<String?>(null) }
+    var rerecordBannerNonce by remember { mutableIntStateOf(0) }
+    var prepareProgress by remember { mutableFloatStateOf(initialPrepJob?.progress?.coerceIn(0f, 1f) ?: 0f) }
+    var prepareStep by remember {
+        mutableStateOf(
+            initialPrepJob?.step ?: if (autoReuseAiOnOpen) "正在检查本地伴奏缓存…" else "选择伴奏生成方式"
+        )
+    }
     var prepareError by remember { mutableStateOf<String?>(initialPrepJob?.error) }
     var fallbackNotice by remember {
         mutableStateOf<String?>(
@@ -304,8 +337,85 @@ fun MobileKaraokeScreen(
         tempRecFile = null
     }
 
+    fun deleteFastTempDir() {
+        fastTempDir?.let { dir -> runCatching { dir.deleteRecursively() } }
+        fastTempDir = null
+    }
+
+    fun triggerAiPrep(force: Boolean) {
+        hasStartedPrep = true
+        prepareError = null
+        fallbackNotice = null
+        prepareProgress = 0.05f
+        prepareStep = if (force) "正在重新生成云端 AI 伴奏…" else "正在检查本地伴奏缓存…"
+        if (force) {
+            preparedAssets = null
+        }
+        val manager = prepManager
+        if (manager != null) {
+            scope.launch {
+                manager.startOrReuse(
+                    track = track,
+                    forceRegenerate = force,
+                    resolveAudio = resolveAudioFile,
+                )
+            }
+        } else {
+            prepareAttempt++
+        }
+    }
+
+    fun startFastPrepare() {
+        if (isFastPreparing) return
+        isFastPreparing = true
+        prepareError = null
+        fallbackNotice = null
+        prepareProgress = 0.1f
+        prepareStep = "正在获取歌曲音频…"
+        deleteFastTempDir()
+        val dir = File(context.cacheDir, "karaoke_fast_${System.currentTimeMillis()}")
+        scope.launch {
+            try {
+                val audioFile = withContext(Dispatchers.IO) { resolveAudioFile() }
+                if (audioFile == null || !audioFile.isFile) {
+                    throw IllegalStateException("未能获取当前歌曲的音频文件，请先缓冲或下载后重试")
+                }
+                prepareProgress = 0.35f
+                prepareStep = "正在解码并分离本地伴奏…"
+                withContext(Dispatchers.IO) {
+                    dir.mkdirs()
+                    val mixPcm = File(dir, "mix.f32")
+                    val accPcm = File(dir, "acc.f32")
+                    val vocPcm = File(dir, "voc.f32")
+                    decodeAudioToStereoF32Pcm(audioFile, mixPcm)
+                    separateMidSidePcmFiles(mixPcm, accPcm, vocPcm)
+                    runCatching { mixPcm.delete() }
+                }
+                fastTempDir = dir
+                preparedAssets = PreparedKaraokeAssets(
+                    accFile = File(dir, "acc.f32"),
+                    vocFile = File(dir, "voc.f32"),
+                    pitchTrack = PitchTrack(version = 2),
+                    stemSource = StemSource.LOCAL,
+                )
+                prepareProgress = 1f
+                prepareStep = "本地极速伴奏已就绪"
+            } catch (cancel: CancellationException) {
+                runCatching { dir.deleteRecursively() }
+                throw cancel
+            } catch (t: Throwable) {
+                runCatching { dir.deleteRecursively() }
+                prepareError = t.message?.ifBlank { null } ?: "本地伴奏生成失败"
+                prepareStep = "生成失败"
+            } finally {
+                isFastPreparing = false
+            }
+        }
+    }
+
     fun applyPrepJob(job: KaraokePrepJobState?) {
         if (job == null || job.stemKey != stemKey) return
+        if (selectedMode != MobileKaraokeMode.AI_FULL) return
         prepareProgress = job.progress.coerceIn(0f, 1f)
         prepareStep = job.step
         prepareError = job.error
@@ -495,6 +605,7 @@ fun MobileKaraokeScreen(
             closeSingingSession()
             closeReviewPlayer()
             deleteTempRecFile()
+            deleteFastTempDir()
         }
     }
 
@@ -506,18 +617,30 @@ fun MobileKaraokeScreen(
         onClose()
     }
 
-    // Stage 1: Full preloading + device latency detection + history & server sync.
+    // Stage 1: Device latency detection + history & server sync, plus auto-reuse only when AI prep is ready.
     LaunchedEffect(track.id, prepareAttempt) {
         val reusableJob = prepManager?.activeJob?.value
             ?.takeIf { it.stemKey == stemKey && it.error == null }
         if (reusableJob != null) {
             applyPrepJob(reusableJob)
+        } else if (autoReuseAiOnOpen) {
+            preparedAssets = null
+            prepareError = null
+            fallbackNotice = null
+            prepareProgress = 0.06f
+            prepareStep = "正在准备 AI 完整伴奏…"
+        } else if (!hasStartedPrep) {
+            preparedAssets = null
+            prepareError = null
+            fallbackNotice = null
+            prepareProgress = 0f
+            prepareStep = "选择伴奏生成方式"
         } else {
             preparedAssets = null
             prepareError = null
             fallbackNotice = null
             prepareProgress = 0.06f
-            prepareStep = "正在检测音频输出设备与延迟…"
+            prepareStep = "正在准备伴奏…"
         }
 
         val lyricsResolver = resolveLyrics
@@ -584,12 +707,25 @@ fun MobileKaraokeScreen(
         }
 
         if (prepManager != null) {
-            prepManager.startOrReuse(track, resolveAudioFile)
+            if (autoReuseAiOnOpen) {
+                prepManager.startOrReuse(
+                    track = track,
+                    forceRegenerate = false,
+                    resolveAudio = resolveAudioFile,
+                )
+                if (prepManager.activeJob.value?.stemKey != stemKey) {
+                    hasStartedPrep = false
+                    prepareProgress = 0f
+                    prepareStep = "选择伴奏生成方式"
+                }
+            }
             launch {
                 prepManager.activeJob.collect { job -> applyPrepJob(job) }
             }
             return@LaunchedEffect
         }
+
+        if (!hasStartedPrep || selectedMode != MobileKaraokeMode.AI_FULL) return@LaunchedEffect
 
         try {
             val assets = withContext(Dispatchers.IO) {
@@ -742,10 +878,14 @@ fun MobileKaraokeScreen(
     val activeScorer = remember(sessionNonce, preparedAssets, effectiveBars) {
         preparedAssets?.let { KaraokeScorer(it.pitchTrack.copy(bars = effectiveBars)) }
     }
-    LaunchedEffect(stage, sessionNonce) {
+    LaunchedEffect(stage, sessionNonce, selectedMode) {
         if (stage != KaraokeStage.SINGING) return@LaunchedEffect
         val session = activeSession ?: return@LaunchedEffect
-        val scorer = activeScorer ?: return@LaunchedEffect
+        val scorer = if (selectedMode == MobileKaraokeMode.AI_FULL) {
+            activeScorer ?: return@LaunchedEffect
+        } else {
+            null
+        }
         var lastEvaluatedPos = -1L
         var lastLineIndex = -1
         var hadStartedPlaying = false
@@ -760,35 +900,37 @@ fun MobileKaraokeScreen(
 
             if (playing) {
                 hadStartedPlaying = true
-                if (pos != lastEvaluatedPos) {
-                    val midi = latestMidiRef.get()
-                    val hit = scorer.evaluateFrame(pos, midi)
-                    sungMidi = midi
-                    hitVerdict = hit.verdict
-                    combo = hit.combo
-                    if (hit.combo > maxCombo) maxCombo = hit.combo
-                    lastEvaluatedPos = pos
+                if (scorer != null) {
+                    if (pos != lastEvaluatedPos) {
+                        val midi = latestMidiRef.get()
+                        val hit = scorer.evaluateFrame(pos, midi)
+                        sungMidi = midi
+                        hitVerdict = hit.verdict
+                        combo = hit.combo
+                        if (hit.combo > maxCombo) maxCombo = hit.combo
+                        lastEvaluatedPos = pos
 
-                    frameTick++
-                    if (frameTick % 4 == 0 || hit.verdict != null) {
-                        val summary = scorer.summary()
-                        liveScore = summary.totalScore
-                        liveGrade = summary.grade
-                    }
-                }
-
-                if (!resolvedLyrics.isEmpty) {
-                    val idx = resolvedLyrics.activeIndexAt(pos + lyricOffsetMs)
-                    if (lastLineIndex >= 0 && idx > lastLineIndex && lastLineIndex < resolvedLyrics.lines.size) {
-                        val prevStart = (resolvedLyrics.lines[lastLineIndex].timeMs - lyricOffsetMs).coerceAtLeast(0L)
-                        val prevEnd = (resolvedLyrics.lines[idx].timeMs - lyricOffsetMs).coerceAtLeast(prevStart)
-                        val grade = scorer.finishLine(prevStart, prevEnd)
-                        if (grade != null) {
-                            lineGradeBadge = grade
-                            lineGradeNonce++
+                        frameTick++
+                        if (frameTick % 4 == 0 || hit.verdict != null) {
+                            val summary = scorer.summary()
+                            liveScore = summary.totalScore
+                            liveGrade = summary.grade
                         }
                     }
-                    if (idx >= 0) lastLineIndex = idx
+
+                    if (!resolvedLyrics.isEmpty) {
+                        val idx = resolvedLyrics.activeIndexAt(pos + lyricOffsetMs)
+                        if (lastLineIndex >= 0 && idx > lastLineIndex && lastLineIndex < resolvedLyrics.lines.size) {
+                            val prevStart = (resolvedLyrics.lines[lastLineIndex].timeMs - lyricOffsetMs).coerceAtLeast(0L)
+                            val prevEnd = (resolvedLyrics.lines[idx].timeMs - lyricOffsetMs).coerceAtLeast(prevStart)
+                            val grade = scorer.finishLine(prevStart, prevEnd)
+                            if (grade != null) {
+                                lineGradeBadge = grade
+                                lineGradeNonce++
+                            }
+                        }
+                        if (idx >= 0) lastLineIndex = idx
+                    }
                 }
             } else if (hadStartedPlaying && !isSingPaused && dur > 0L && pos >= dur - 300L) {
                 enterReviewStage(scorer, dur)
@@ -804,6 +946,13 @@ fun MobileKaraokeScreen(
         if (lineGradeBadge == null) return@LaunchedEffect
         delay(1200L)
         lineGradeBadge = null
+    }
+
+    // Auto-fade the re-record hint banner after 2s.
+    LaunchedEffect(rerecordBannerNonce) {
+        if (rerecordBanner == null) return@LaunchedEffect
+        delay(2000L)
+        rerecordBanner = null
     }
 
     // Stage 3: Poll review player position & playback state.
@@ -919,7 +1068,7 @@ fun MobileKaraokeScreen(
             KaraokeTopBar(
                 title = track.title,
                 artist = track.artist,
-                showLiveScore = stage == KaraokeStage.SINGING,
+                showLiveScore = stage == KaraokeStage.SINGING && selectedMode == MobileKaraokeMode.AI_FULL,
                 liveScore = liveScore,
                 liveGrade = liveGrade,
                 onClose = {
@@ -933,6 +1082,10 @@ fun MobileKaraokeScreen(
 
             when (stage) {
                 KaraokeStage.PREPARE -> {
+                    val isPreparingForUi = isFastPreparing || (
+                        selectedMode == MobileKaraokeMode.AI_FULL &&
+                        hasStartedPrep && preparedAssets == null && prepareError == null
+                    )
                     PrepareStageContent(
                         prepareProgress = prepareProgress,
                         prepareStep = prepareStep,
@@ -940,14 +1093,55 @@ fun MobileKaraokeScreen(
                         fallbackNotice = fallbackNotice,
                         permissionMessage = permissionMessage,
                         preparedAssets = preparedAssets,
+                        selectedMode = selectedMode,
+                        hasStartedPrep = hasStartedPrep,
+                        isFastPreparing = isFastPreparing,
                         activeDevice = activeDevice,
                         latencyMs = latencyMs,
                         isCalibrating = isCalibrating,
                         calibrationMessage = calibrationMessage,
                         records = records,
                         playingRecordId = playingRecordId,
-                        onRetryPrepare = { prepareAttempt++ },
-                        canBackgroundPrepare = prepManager != null && preparedAssets == null && prepareError == null,
+                        onSelectMode = { mode ->
+                            if (mode != selectedMode && !isPreparingForUi) {
+                                selectedMode = mode
+                                prepareError = null
+                                fallbackNotice = null
+                                preparedAssets = null
+                                hasStartedPrep = false
+                                prepareProgress = 0f
+                                prepareStep = "选择伴奏生成方式"
+                                deleteFastTempDir()
+                                if (mode == MobileKaraokeMode.AI_FULL) {
+                                    val current = prepManager?.activeJob?.value
+                                        ?.takeIf { it.stemKey == stemKey && it.error == null }
+                                    if (current != null) {
+                                        hasStartedPrep = true
+                                        applyPrepJob(current)
+                                    }
+                                }
+                            }
+                        },
+                        onStartPrepare = {
+                            if (selectedMode == MobileKaraokeMode.LOCAL_FAST) {
+                                startFastPrepare()
+                            } else if (!karaokeStore.loadConfig().isConfigured) {
+                                showKaraokeConfigDialog = true
+                            } else {
+                                triggerAiPrep(force = false)
+                            }
+                        },
+                        onRegenerate = { triggerAiPrep(force = true) },
+                        onRetryPrepare = {
+                            if (selectedMode == MobileKaraokeMode.LOCAL_FAST) {
+                                startFastPrepare()
+                            } else {
+                                triggerAiPrep(force = false)
+                            }
+                        },
+                        canBackgroundPrepare = selectedMode == MobileKaraokeMode.AI_FULL &&
+                            hasStartedPrep && prepManager != null &&
+                            preparedAssets == null && prepareError == null,
                         onBackgroundPrepare = { onClose() },
                         onStartSinging = { ensureMicPermissionThen(MicPendingAction.START_SINGING) },
                         onCalibrate = { ensureMicPermissionThen(MicPendingAction.CALIBRATE) },
@@ -1004,66 +1198,116 @@ fun MobileKaraokeScreen(
                     val canSkipIntro = firstLyricMs > 5000L &&
                         singPositionMs < firstLyricMs - 2500L &&
                         countdownValue == null
+                    val showPitchStage = selectedMode == MobileKaraokeMode.AI_FULL
 
-                    SingingStageContent(
-                        bars = pitchBars,
-                        lyrics = resolvedLyrics,
-                        positionMs = singPositionMs,
-                        sungMidi = sungMidi,
-                        hitVerdict = hitVerdict,
-                        combo = combo,
-                        lineGradeBadge = lineGradeBadge,
-                        countdownValue = countdownValue,
-                        canSkipIntro = canSkipIntro,
-                        origVocalVolume = origVocalVolume,
-                        lyricOffsetMs = lyricOffsetMs,
-                        isPaused = isSingPaused,
-                        onSkipIntro = {
-                            val session = activeSession ?: return@SingingStageContent
-                            val targetMs = (firstLyricMs - 2000L).coerceAtLeast(0L)
-                            session.seekMs(targetMs)
-                            singPositionMs = targetMs
-                            if (isSingPaused) {
-                                isSingPaused = false
-                                session.play()
-                            }
-                            countdownJob?.cancel()
-                            countdownJob = scope.launch {
-                                for (n in 3 downTo 1) {
-                                    countdownValue = n
-                                    delay(620L)
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        SingingStageContent(
+                            bars = pitchBars,
+                            lyrics = resolvedLyrics,
+                            positionMs = singPositionMs,
+                            sungMidi = sungMidi,
+                            hitVerdict = hitVerdict,
+                            combo = combo,
+                            lineGradeBadge = lineGradeBadge,
+                            countdownValue = countdownValue,
+                            canSkipIntro = canSkipIntro,
+                            showPitchStage = showPitchStage,
+                            origVocalVolume = origVocalVolume,
+                            lyricOffsetMs = lyricOffsetMs,
+                            isPaused = isSingPaused,
+                            onSkipIntro = {
+                                val session = activeSession
+                                if (session != null) {
+                                    val targetMs = (firstLyricMs - 2000L).coerceAtLeast(0L)
+                                    session.seekMs(targetMs)
+                                    singPositionMs = targetMs
+                                    if (isSingPaused) {
+                                        isSingPaused = false
+                                        session.play()
+                                    }
+                                    countdownJob?.cancel()
+                                    countdownJob = scope.launch {
+                                        for (n in 3 downTo 1) {
+                                            countdownValue = n
+                                            delay(620L)
+                                        }
+                                        countdownValue = null
+                                    }
                                 }
-                                countdownValue = null
+                            },
+                            onOrigVocalChange = { value ->
+                                origVocalVolume = value
+                                activeSession?.setGains(0.88f, value)
+                            },
+                            onAdjustLyricOffset = { deltaMs ->
+                                lyricOffsetMs = (lyricOffsetMs + deltaMs).coerceIn(-5000L, 5000L)
+                            },
+                            onRerecordLine = { line ->
+                                val session = activeSession
+                                if (session != null) {
+                                    val leadInMs = (line.timeMs - 1500L).coerceAtLeast(0L)
+                                    session.seekMs(leadInMs)
+                                    singPositionMs = leadInMs
+                                    val scorer = if (selectedMode == MobileKaraokeMode.AI_FULL) activeScorer else null
+                                    if (scorer != null) {
+                                        scorer.rewindTo(leadInMs)
+                                        val summary = scorer.summary()
+                                        liveScore = summary.totalScore
+                                        liveGrade = summary.grade
+                                    }
+                                    combo = 0
+                                    if (isSingPaused) {
+                                        isSingPaused = false
+                                        session.play()
+                                    }
+                                    rerecordBanner = "已定位到「${line.text.take(12)}」，准备重录"
+                                    rerecordBannerNonce++
+                                }
+                            },
+                            onRestart = { startSingingNow() },
+                            onTogglePause = {
+                                val session = activeSession
+                                if (session != null && countdownValue == null) {
+                                    if (isSingPaused) {
+                                        isSingPaused = false
+                                        session.play()
+                                    } else {
+                                        isSingPaused = true
+                                        session.pause()
+                                    }
+                                }
+                            },
+                            onFinish = {
+                                enterReviewStage(
+                                    if (selectedMode == MobileKaraokeMode.AI_FULL) activeScorer else null,
+                                    singDurationMs,
+                                )
+                            },
+                        )
+                        rerecordBanner?.let { banner ->
+                            Surface(
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .padding(top = 10.dp),
+                                shape = RoundedCornerShape(999.dp),
+                                color = Color.Black.copy(alpha = 0.62f),
+                                border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.5f)),
+                            ) {
+                                Text(
+                                    text = banner,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                                )
                             }
-                        },
-                        onOrigVocalChange = { value ->
-                            origVocalVolume = value
-                            activeSession?.setGains(0.88f, value)
-                        },
-                        onAdjustLyricOffset = { deltaMs ->
-                            lyricOffsetMs = (lyricOffsetMs + deltaMs).coerceIn(-5000L, 5000L)
-                        },
-                        onRestart = { startSingingNow() },
-                        onTogglePause = {
-                            val session = activeSession ?: return@SingingStageContent
-                            if (countdownValue != null) return@SingingStageContent
-                            if (isSingPaused) {
-                                isSingPaused = false
-                                session.play()
-                            } else {
-                                isSingPaused = true
-                                session.pause()
-                            }
-                        },
-                        onFinish = {
-                            enterReviewStage(activeScorer, singDurationMs)
-                        },
-                    )
+                        }
+                    }
                 }
 
                 KaraokeStage.REVIEW -> {
                     ReviewStageContent(
                         summary = finalSummary,
+                        showScore = selectedMode == MobileKaraokeMode.AI_FULL,
                         maxCombo = maxCombo,
                         mix = reviewMix,
                         positionMs = reviewPositionMs,
@@ -1073,13 +1317,15 @@ fun MobileKaraokeScreen(
                         isSavedUpToDate = savedWorkFile != null && !mixDirtySinceSave,
                         reviewMessage = reviewMessage,
                         onTogglePlay = {
-                            val player = reviewPlayer ?: return@ReviewStageContent
-                            if (player.isPlaying) {
-                                player.pause()
-                                isReviewPlaying = false
-                            } else {
-                                player.play()
-                                isReviewPlaying = true
+                            val player = reviewPlayer
+                            if (player != null) {
+                                if (player.isPlaying) {
+                                    player.pause()
+                                    isReviewPlaying = false
+                                } else {
+                                    player.play()
+                                    isReviewPlaying = true
+                                }
                             }
                         },
                         onSeek = { ms ->
@@ -1121,6 +1367,31 @@ fun MobileKaraokeScreen(
                 }
             }
         }
+    }
+
+    if (showKaraokeConfigDialog) {
+        AlertDialog(
+            onDismissRequest = { showKaraokeConfigDialog = false },
+            title = { Text("尚未配置 K 歌服务") },
+            text = {
+                Text("AI 完整 K 歌需要先在设置中配置服务端地址与访问令牌；也可切换「本地极速伴奏」直接演唱。")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showKaraokeConfigDialog = false
+                        onOpenSettings()
+                    },
+                ) {
+                    Text("去设置")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showKaraokeConfigDialog = false }) {
+                    Text("暂不")
+                }
+            },
+        )
     }
 }
 
@@ -1215,12 +1486,18 @@ private fun PrepareStageContent(
     fallbackNotice: String?,
     permissionMessage: String?,
     preparedAssets: PreparedKaraokeAssets?,
+    selectedMode: MobileKaraokeMode,
+    hasStartedPrep: Boolean,
+    isFastPreparing: Boolean,
     activeDevice: ActiveAudioDeviceInfo,
     latencyMs: Int,
     isCalibrating: Boolean,
     calibrationMessage: String?,
     records: List<KaraokeRecord>,
     playingRecordId: String?,
+    onSelectMode: (MobileKaraokeMode) -> Unit,
+    onStartPrepare: () -> Unit,
+    onRegenerate: () -> Unit,
     onRetryPrepare: () -> Unit,
     canBackgroundPrepare: Boolean,
     onBackgroundPrepare: () -> Unit,
@@ -1231,6 +1508,12 @@ private fun PrepareStageContent(
     onDeleteRecord: (KaraokeRecord) -> Unit,
 ) {
     val isReady = preparedAssets != null && prepareError == null
+    val isIdle = !isFastPreparing && !hasStartedPrep && preparedAssets == null && prepareError == null
+    val isPreparing = isFastPreparing || (
+        selectedMode == MobileKaraokeMode.AI_FULL &&
+        hasStartedPrep && preparedAssets == null && prepareError == null
+    )
+    val modeCardsEnabled = !isPreparing
     val offlineNotice = if (preparedAssets?.stemSource == StemSource.LOCAL) {
         "当前为本地离线伴奏，配置「设置 → K 歌服务」可解锁云端 AI 精准人声分离"
     } else {
@@ -1244,6 +1527,33 @@ private fun PrepareStageContent(
             .padding(horizontal = 18.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        // 0. Two-mode selection cards
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            KaraokeModeOptionCard(
+                emoji = "🎵",
+                title = "本地极速伴奏",
+                subtitle = "免服务器 · 几秒出声 · 仅伴奏歌词（无音高打分）",
+                selected = selectedMode == MobileKaraokeMode.LOCAL_FAST,
+                accent = GoldAccent,
+                enabled = modeCardsEnabled && !isFastPreparing,
+                onClick = { onSelectMode(MobileKaraokeMode.LOCAL_FAST) },
+                modifier = Modifier.weight(1f),
+            )
+            KaraokeModeOptionCard(
+                emoji = "✨",
+                title = "AI 完整 K 歌",
+                subtitle = "云端 AI 分离 · 平稳音高轨 · 实时打分",
+                selected = selectedMode == MobileKaraokeMode.AI_FULL,
+                accent = CyanAccent,
+                enabled = modeCardsEnabled,
+                onClick = { onSelectMode(MobileKaraokeMode.AI_FULL) },
+                modifier = Modifier.weight(1f),
+            )
+        }
+
         // 1. Preload Status Card
         KaraokeGlassPanel {
             Row(
@@ -1256,15 +1566,18 @@ private fun PrepareStageContent(
                     style = MaterialTheme.typography.titleMedium,
                     color = Color.White,
                 )
-                val badgeText = when (preparedAssets?.stemSource) {
-                    StemSource.CLOUD -> "云端 AI 伴奏"
-                    StemSource.LOCAL -> "本地消音伴奏"
-                    null -> "预加载中"
+                val badgeText = when {
+                    preparedAssets?.stemSource == StemSource.CLOUD -> "云端 AI 伴奏"
+                    preparedAssets?.stemSource == StemSource.LOCAL -> "本地消音伴奏"
+                    isIdle && selectedMode == MobileKaraokeMode.LOCAL_FAST -> "本地极速"
+                    isIdle -> "AI 完整"
+                    else -> "准备中…"
                 }
-                val badgeColor = when (preparedAssets?.stemSource) {
-                    StemSource.CLOUD -> CyanAccent
-                    StemSource.LOCAL -> GoldAccent
-                    null -> Color.White.copy(alpha = 0.7f)
+                val badgeColor = when {
+                    preparedAssets?.stemSource == StemSource.CLOUD -> CyanAccent
+                    preparedAssets?.stemSource == StemSource.LOCAL -> GoldAccent
+                    isIdle -> Color.White.copy(alpha = 0.7f)
+                    else -> CyanAccent
                 }
                 Box(
                     modifier = Modifier
@@ -1299,13 +1612,20 @@ private fun PrepareStageContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
+                val statusText = when {
+                    prepareError != null -> prepareError
+                    isIdle && selectedMode == MobileKaraokeMode.LOCAL_FAST ->
+                        "本地极速模式：无需配置，几秒生成纯伴奏"
+                    isIdle -> "AI 完整模式：云端分离人声并生成音高打分轨"
+                    else -> prepareStep
+                }
                 Text(
-                    text = prepareError ?: prepareStep,
+                    text = statusText,
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (prepareError != null) CoralAccent else Color.White.copy(alpha = 0.80f),
                     modifier = Modifier.weight(1f),
                 )
-                if (prepareError == null) {
+                if (prepareError == null && !isIdle) {
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = "${(prepareProgress.coerceIn(0f, 1f) * 100f).roundToInt()}%",
@@ -1356,26 +1676,16 @@ private fun PrepareStageContent(
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("重试云端 AI")
+                    Text(if (selectedMode == MobileKaraokeMode.LOCAL_FAST) "重试本地生成" else "重试云端 AI")
                 }
-            } else {
-                val buttonBrush = if (isReady) {
-                    Brush.horizontalGradient(listOf(CyanAccent, TealAccent))
-                } else {
-                    Brush.horizontalGradient(
-                        listOf(
-                            Color.White.copy(alpha = 0.12f),
-                            Color.White.copy(alpha = 0.12f),
-                        )
-                    )
-                }
+            } else if (isReady) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp)
                         .clip(RoundedCornerShape(16.dp))
-                        .background(buttonBrush)
-                        .clickable(enabled = isReady, onClick = onStartSinging),
+                        .background(Brush.horizontalGradient(listOf(CyanAccent, TealAccent)))
+                        .clickable(onClick = onStartSinging),
                     contentAlignment = Alignment.Center,
                 ) {
                     Row(
@@ -1385,13 +1695,79 @@ private fun PrepareStageContent(
                         Icon(
                             imageVector = Icons.Rounded.Mic,
                             contentDescription = null,
-                            tint = if (isReady) Color(0xFF04141F) else Color.White.copy(alpha = 0.45f),
+                            tint = Color(0xFF04141F),
                             modifier = Modifier.size(20.dp),
                         )
                         Text(
-                            text = if (isReady) "开始演唱" else "正在准备伴奏…",
+                            text = "开始演唱",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                            color = if (isReady) Color(0xFF04141F) else Color.White.copy(alpha = 0.45f),
+                            color = Color(0xFF04141F),
+                        )
+                    }
+                }
+                if (selectedMode == MobileKaraokeMode.AI_FULL) {
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = onRegenerate,
+                        enabled = !isPreparing,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            tint = CyanAccent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("重新生成", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            } else {
+                val canPrepare = !isPreparing
+                val buttonBrush = Brush.horizontalGradient(
+                    listOf(
+                        Color.White.copy(alpha = if (canPrepare) 0.18f else 0.10f),
+                        Color.White.copy(alpha = if (canPrepare) 0.14f else 0.10f),
+                    )
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(buttonBrush)
+                        .clickable(enabled = canPrepare, onClick = onStartPrepare),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (isPreparing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White.copy(alpha = 0.7f),
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Mic,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Text(
+                            text = when {
+                                isPreparing -> "正在准备伴奏…"
+                                selectedMode == MobileKaraokeMode.LOCAL_FAST -> "生成本地极速伴奏"
+                                else -> "生成 AI 完整伴奏"
+                            },
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = if (canPrepare) Color.White else Color.White.copy(alpha = 0.45f),
                         )
                     }
                 }
@@ -1548,6 +1924,73 @@ private fun PrepareStageContent(
 }
 
 @Composable
+private fun KaraokeModeOptionCard(
+    emoji: String,
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    accent: Color,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .heightIn(min = 116.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(
+                color = if (selected) accent.copy(alpha = 0.16f) else GlassCardBg,
+                shape = RoundedCornerShape(18.dp),
+            )
+            .border(
+                width = if (selected) 1.5.dp else 1.dp,
+                color = if (selected) accent else GlassCardBorder,
+                shape = RoundedCornerShape(18.dp),
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(text = emoji, fontSize = 16.sp)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = if (selected) Color.White else Color.White.copy(alpha = 0.72f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Text(
+            text = subtitle,
+            style = MaterialTheme.typography.labelSmall.copy(lineHeight = 15.sp),
+            color = if (selected) Color.White.copy(alpha = 0.82f) else Color.White.copy(alpha = 0.50f),
+        )
+        if (selected) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = "已选择",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = accent,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun HistoryRecordItem(
     record: KaraokeRecord,
     isPlaying: Boolean,
@@ -1677,12 +2120,14 @@ private fun SingingStageContent(
     lineGradeBadge: String?,
     countdownValue: Int?,
     canSkipIntro: Boolean,
+    showPitchStage: Boolean,
     origVocalVolume: Float,
     lyricOffsetMs: Long,
     isPaused: Boolean,
     onSkipIntro: () -> Unit,
     onOrigVocalChange: (Float) -> Unit,
     onAdjustLyricOffset: (Long) -> Unit,
+    onRerecordLine: (LyricLine) -> Unit,
     onRestart: () -> Unit,
     onTogglePause: () -> Unit,
     onFinish: () -> Unit,
@@ -1694,97 +2139,74 @@ private fun SingingStageContent(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // Top ~30%: Pitch canvas + line grade bubble + 3-2-1 countdown overlay
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(0.30f)
-                .clip(RoundedCornerShape(20.dp))
-                .background(Color.Black.copy(alpha = 0.28f))
-                .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(20.dp)),
-        ) {
-            KaraokePitchCanvas(
-                bars = bars,
-                positionMs = positionMs,
-                sungMidi = sungMidi,
-                hitVerdict = hitVerdict,
-                combo = combo,
-                modifier = Modifier.fillMaxSize(),
-            )
-
-            // Single-line grade bubble
-            androidx.compose.animation.AnimatedVisibility(
-                visible = lineGradeBadge != null,
-                enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.72f, animationSpec = tween(180)),
-                exit = fadeOut(tween(320)) + scaleOut(targetScale = 1.12f, animationSpec = tween(320)),
+        if (showPitchStage) {
+            Box(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 12.dp),
+                    .fillMaxWidth()
+                    .weight(0.30f)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color.Black.copy(alpha = 0.28f))
+                    .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(20.dp)),
             ) {
-                val grade = lineGradeBadge.orEmpty()
-                val color = gradeAccentColor(grade)
-                Box(
-                    modifier = Modifier
-                        .background(color.copy(alpha = 0.26f), RoundedCornerShape(999.dp))
-                        .border(1.2.dp, color, RoundedCornerShape(999.dp))
-                        .padding(horizontal = 16.dp, vertical = 5.dp),
-                ) {
-                    Text(
-                        text = grade,
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = 1.sp,
-                        ),
-                        color = Color.White,
-                    )
-                }
-            }
+                KaraokePitchCanvas(
+                    bars = bars,
+                    positionMs = positionMs,
+                    sungMidi = sungMidi,
+                    hitVerdict = hitVerdict,
+                    combo = combo,
+                    modifier = Modifier.fillMaxSize(),
+                )
 
-            // 3 · 2 · 1 countdown overlay
-            androidx.compose.animation.AnimatedVisibility(
-                visible = countdownValue != null,
-                enter = fadeIn(tween(120)) + scaleIn(initialScale = 0.7f, animationSpec = tween(160)),
-                exit = fadeOut(tween(160)),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                Box(
+                // Single-line grade bubble
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = lineGradeBadge != null,
+                    enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.72f, animationSpec = tween(180)),
+                    exit = fadeOut(tween(320)) + scaleOut(targetScale = 1.12f, animationSpec = tween(320)),
                     modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.35f)),
-                    contentAlignment = Alignment.Center,
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 12.dp),
                 ) {
+                    val grade = lineGradeBadge.orEmpty()
+                    val color = gradeAccentColor(grade)
                     Box(
                         modifier = Modifier
-                            .size(72.dp)
-                            .background(CyanAccent.copy(alpha = 0.24f), CircleShape)
-                            .border(2.dp, CyanAccent, CircleShape),
-                        contentAlignment = Alignment.Center,
+                            .background(color.copy(alpha = 0.26f), RoundedCornerShape(999.dp))
+                            .border(1.2.dp, color, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 16.dp, vertical = 5.dp),
                     ) {
                         Text(
-                            text = countdownValue?.toString().orEmpty(),
-                            style = MaterialTheme.typography.headlineLarge.copy(
-                                fontSize = 36.sp,
+                            text = grade,
+                            style = MaterialTheme.typography.titleMedium.copy(
                                 fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 1.sp,
                             ),
                             color = Color.White,
                         )
                     }
                 }
+
+                SingingCountdownOverlay(countdownValue)
             }
         }
 
-        // Middle ~42%: Word-by-word sweep lyrics + skip intro capsule
+        // Middle: Word-by-word sweep lyrics + skip intro capsule
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(0.42f)
+                .weight(if (showPitchStage) 0.42f else 1f)
                 .padding(horizontal = 6.dp),
             contentAlignment = Alignment.Center,
         ) {
             KaraokeSweepLyricsView(
                 lyrics = lyrics,
                 adjustedPositionMs = positionMs + lyricOffsetMs,
+                onRerecordLine = onRerecordLine,
                 modifier = Modifier.fillMaxWidth(),
             )
+
+            if (!showPitchStage) {
+                SingingCountdownOverlay(countdownValue)
+            }
 
             androidx.compose.animation.AnimatedVisibility(
                 visible = canSkipIntro,
@@ -1934,14 +2356,49 @@ private fun SingingStageContent(
 }
 
 @Composable
+private fun SingingCountdownOverlay(countdownValue: Int?) {
+    androidx.compose.animation.AnimatedVisibility(
+        visible = countdownValue != null,
+        enter = fadeIn(tween(120)) + scaleIn(initialScale = 0.7f, animationSpec = tween(160)),
+        exit = fadeOut(tween(160)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.35f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .background(CyanAccent.copy(alpha = 0.24f), CircleShape)
+                    .border(2.dp, CyanAccent, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = countdownValue?.toString().orEmpty(),
+                    style = MaterialTheme.typography.headlineLarge.copy(
+                        fontSize = 36.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                    ),
+                    color = Color.White,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun KaraokeSweepLyricsView(
     lyrics: ParsedLyrics,
     adjustedPositionMs: Long,
+    onRerecordLine: (LyricLine) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     if (lyrics.isEmpty) {
         Text(
-            text = "暂无歌词，请跟随上方音高线演唱",
+            text = "暂无歌词，请跟随音乐演唱",
             style = MaterialTheme.typography.bodyLarge,
             color = Color.White.copy(alpha = 0.60f),
             textAlign = TextAlign.Center,
@@ -1950,66 +2407,110 @@ private fun KaraokeSweepLyricsView(
         return
     }
 
+    val lines = lyrics.lines
+    val listState = rememberLazyListState()
     val activeIdx = lyrics.activeIndexAt(adjustedPositionMs)
-    val currentLine: LyricLine? = lyrics.lines.getOrNull(activeIdx)
-    val next1: LyricLine? = lyrics.lines.getOrNull(if (activeIdx < 0) 0 else activeIdx + 1)
-    val next2: LyricLine? = lyrics.lines.getOrNull(if (activeIdx < 0) 1 else activeIdx + 2)
+    val isDragged by listState.interactionSource.collectIsDraggedAsState()
+    var manualScrollLock by remember { mutableStateOf(false) }
+    var scrollResetNonce by remember { mutableIntStateOf(0) }
 
-    Column(
-        modifier = modifier.padding(horizontal = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        if (currentLine != null) {
-            val annotated = buildSweepLyricText(currentLine, adjustedPositionMs)
-            Text(
-                text = annotated,
-                style = MaterialTheme.typography.headlineMedium.copy(
-                    fontSize = 24.sp,
-                    lineHeight = 33.sp,
-                    fontWeight = FontWeight.Bold,
-                ),
-                textAlign = TextAlign.Center,
+    LaunchedEffect(isDragged, listState.isScrollInProgress) {
+        if (isDragged) {
+            manualScrollLock = true
+        } else if (!listState.isScrollInProgress && manualScrollLock) {
+            delay(3000L)
+            manualScrollLock = false
+        }
+    }
+
+    LaunchedEffect(activeIdx, manualScrollLock, scrollResetNonce) {
+        if (manualScrollLock) return@LaunchedEffect
+        if (activeIdx in lines.indices) {
+            listState.animateScrollToItem(
+                index = (activeIdx - 1).coerceAtLeast(0),
             )
-            if (!currentLine.translation.isNullOrBlank()) {
+        }
+    }
+
+    Box(modifier = modifier) {
+        LazyColumn(
+            state = listState,
+            userScrollEnabled = true,
+            contentPadding = PaddingValues(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            itemsIndexed(
+                items = lines,
+                key = { index, line -> "${index}_${line.timeMs}" },
+            ) { index, line ->
+                val isActive = index == activeIdx
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            manualScrollLock = false
+                            scrollResetNonce++
+                            onRerecordLine(line)
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    if (isActive) {
+                        Text(
+                            text = buildSweepLyricText(line, adjustedPositionMs),
+                            style = MaterialTheme.typography.headlineMedium.copy(
+                                fontSize = 24.sp,
+                                lineHeight = 33.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            textAlign = TextAlign.Center,
+                        )
+                        if (!line.translation.isNullOrBlank()) {
+                            Text(
+                                text = line.translation,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
+                                color = Color.White.copy(alpha = 0.72f),
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
+                        val isPast = index < activeIdx
+                        Text(
+                            text = line.text,
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontSize = if (isPast) 15.sp else 16.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            color = Color.White.copy(alpha = if (isPast) 0.34f else 0.56f),
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (manualScrollLock) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 4.dp),
+                shape = RoundedCornerShape(999.dp),
+                color = Color.Black.copy(alpha = 0.55f),
+                border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.45f)),
+            ) {
                 Text(
-                    text = currentLine.translation,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
-                    color = Color.White.copy(alpha = 0.72f),
-                    textAlign = TextAlign.Center,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                    text = "点击任意歌词，从该句回退重录",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.90f),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                 )
             }
-        } else {
-            Text(
-                text = "前奏中…",
-                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
-                color = CyanAccent.copy(alpha = 0.85f),
-                textAlign = TextAlign.Center,
-            )
-        }
-
-        if (next1 != null) {
-            Text(
-                text = next1.text,
-                style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp, fontWeight = FontWeight.Medium),
-                color = Color.White.copy(alpha = 0.44f),
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        if (next2 != null) {
-            Text(
-                text = next2.text,
-                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
-                color = Color.White.copy(alpha = 0.25f),
-                textAlign = TextAlign.Center,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
     }
 }
@@ -2070,6 +2571,7 @@ private fun buildSweepLyricText(line: LyricLine, positionMs: Long) = buildAnnota
 @Composable
 private fun ReviewStageContent(
     summary: KaraokeScoreSummary,
+    showScore: Boolean,
     maxCombo: Int,
     mix: KaraokeMixSettings,
     positionMs: Long,
@@ -2099,65 +2601,101 @@ private fun ReviewStageContent(
     ) {
         // 1. Score Report Card
         KaraokeGlassPanel {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(72.dp)
-                        .background(
-                            brush = Brush.radialGradient(
-                                listOf(gradeColor.copy(alpha = 0.36f), gradeColor.copy(alpha = 0.08f))
-                            ),
-                            shape = CircleShape,
-                        )
-                        .border(2.dp, gradeColor, CircleShape),
-                    contentAlignment = Alignment.Center,
+            if (showScore) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    Text(
-                        text = summary.grade,
-                        style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.ExtraBold),
-                        color = gradeColor,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(72.dp)
+                            .background(
+                                brush = Brush.radialGradient(
+                                    listOf(gradeColor.copy(alpha = 0.36f), gradeColor.copy(alpha = 0.08f))
+                                ),
+                                shape = CircleShape,
+                            )
+                            .border(2.dp, gradeColor, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = summary.grade,
+                            style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.ExtraBold),
+                            color = gradeColor,
+                        )
+                    }
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "本次演唱得分",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.65f),
+                        )
+                        Row(verticalAlignment = Alignment.Bottom) {
+                            Text(
+                                text = "${summary.totalScore.roundToInt()}",
+                                style = MaterialTheme.typography.headlineLarge.copy(
+                                    fontSize = 36.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                ),
+                                color = Color.White,
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "分",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = Color.White.copy(alpha = 0.72f),
+                                modifier = Modifier.padding(bottom = 5.dp),
+                            )
+                        }
+                    }
                 }
 
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "本次演唱得分",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White.copy(alpha = 0.65f),
-                    )
-                    Row(verticalAlignment = Alignment.Bottom) {
+                Spacer(Modifier.height(14.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ScoreStatBox(label = "音准分", value = "${summary.pitchScore.roundToInt()}", modifier = Modifier.weight(1f))
+                    ScoreStatBox(label = "节奏分", value = "${summary.rhythmScore.roundToInt()}", modifier = Modifier.weight(1f))
+                    ScoreStatBox(label = "最高连击", value = "×$maxCombo", modifier = Modifier.weight(1f))
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .background(CyanAccent.copy(alpha = 0.18f), CircleShape)
+                            .border(1.5.dp, CyanAccent.copy(alpha = 0.75f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = null,
+                            tint = CyanAccent,
+                            modifier = Modifier.size(26.dp),
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${summary.totalScore.roundToInt()}",
-                            style = MaterialTheme.typography.headlineLarge.copy(
-                                fontSize = 36.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                            ),
+                            text = "自由清唱完成",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                             color = Color.White,
                         )
-                        Spacer(Modifier.width(4.dp))
+                        Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "分",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = Color.White.copy(alpha = 0.72f),
-                            modifier = Modifier.padding(bottom = 5.dp),
+                            text = "本地极速伴奏未启用 AI 音高打分，可在下方试听混音并保存作品。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White.copy(alpha = 0.68f),
                         )
                     }
                 }
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                ScoreStatBox(label = "音准分", value = "${summary.pitchScore.roundToInt()}", modifier = Modifier.weight(1f))
-                ScoreStatBox(label = "节奏分", value = "${summary.rhythmScore.roundToInt()}", modifier = Modifier.weight(1f))
-                ScoreStatBox(label = "最高连击", value = "×$maxCombo", modifier = Modifier.weight(1f))
             }
         }
 

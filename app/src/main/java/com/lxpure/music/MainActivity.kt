@@ -1311,12 +1311,10 @@ private fun LxPureRoot(container: AppContainer) {
                             }
                         },
                         onOpenKaraoke = {
-                            if (requireKaraokeConfigured()) {
-                                val current = playerState.currentTrack
-                                if (current != null && isPlayerExpanded) {
-                                    if (playerState.isPlaying) container.playerController.togglePlayPause()
-                                    karaokeTrack = current
-                                }
+                            val current = playerState.currentTrack
+                            if (current != null && isPlayerExpanded) {
+                                if (playerState.isPlaying) container.playerController.togglePlayPause()
+                                karaokeTrack = current
                             }
                         }
                     )
@@ -1386,6 +1384,11 @@ private fun LxPureRoot(container: AppContainer) {
                         }
                     },
                     onShareAudioFile = { shareKaraokeAudioFile(context, it) },
+                    onOpenSettings = {
+                        karaokeTrack = null
+                        isPlayerExpanded = false
+                        if (backStack.lastOrNull() != SubRoute.Settings) backStack.add(SubRoute.Settings)
+                    },
                     onClose = { karaokeTrack = null }
                 )
             }

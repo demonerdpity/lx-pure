@@ -51,11 +51,20 @@ private data class VocalTrailPoint(
 
 private class PitchCanvasHolder {
     val trail = ArrayDeque<VocalTrailPoint>(MAX_TRAIL_POINTS + 4)
+    private val midiWindow = ArrayDeque<Float>(3)
+    var smoothedMidi: Float? = null
+        private set
     var lastPositionMs: Long = Long.MIN_VALUE
     var smoothedCenterMidi: Float = (DEFAULT_MIN_MIDI + DEFAULT_MAX_MIDI) * 0.5f
     var smoothedHalfSpan: Float = (DEFAULT_MAX_MIDI - DEFAULT_MIN_MIDI) * 0.5f
     var initializedRange: Boolean = false
     var lastComboVerdict: PitchVerdict = PitchVerdict.PERFECT
+
+    private fun medianMidi(values: List<Float>): Float {
+        val sorted = values.sorted()
+        val mid = sorted.size / 2
+        return if (sorted.size % 2 == 1) sorted[mid] else (sorted[mid - 1] + sorted[mid]) * 0.5f
+    }
 
     fun updateFrame(
         bars: List<PitchBar>,
@@ -65,16 +74,29 @@ private class PitchCanvasHolder {
     ) {
         if (lastPositionMs != Long.MIN_VALUE && positionMs < lastPositionMs - 200L) {
             trail.clear()
+            midiWindow.clear()
+            smoothedMidi = null
         }
         if (hitVerdict == PitchVerdict.PERFECT || hitVerdict == PitchVerdict.GOOD) {
             lastComboVerdict = hitVerdict
         }
 
-        if (sungMidi != null && sungMidi.isFinite() && positionMs != lastPositionMs) {
-            trail.addLast(VocalTrailPoint(positionMs, sungMidi, hitVerdict))
-            while (trail.size > MAX_TRAIL_POINTS) {
-                trail.removeFirst()
+        if (sungMidi != null && sungMidi.isFinite()) {
+            midiWindow.addLast(sungMidi)
+            while (midiWindow.size > 3) {
+                midiWindow.removeFirst()
             }
+            val filteredMidi = medianMidi(midiWindow)
+            smoothedMidi = filteredMidi
+            if (positionMs != lastPositionMs) {
+                trail.addLast(VocalTrailPoint(positionMs, filteredMidi, hitVerdict))
+                while (trail.size > MAX_TRAIL_POINTS) {
+                    trail.removeFirst()
+                }
+            }
+        } else {
+            midiWindow.clear()
+            smoothedMidi = null
         }
         val minKeepMs = positionMs - (WINDOW_MS * PLAYHEAD_FRACTION).toLong() - 400L
         while (trail.isNotEmpty() && trail.first().positionMs < minKeepMs) {
@@ -319,7 +341,7 @@ fun KaraokePitchCanvas(
 
             // 5. Real-time glowing vocal cursor dot on the playhead.
             if (sungMidi != null && sungMidi.isFinite()) {
-                val cursorY = midiToY(sungMidi)
+                val cursorY = midiToY(holder.smoothedMidi ?: sungMidi)
                 val dotColor = verdictColor(hitVerdict)
                 val center = Offset(playheadX, cursorY)
                 val outerRadius = 15.dp.toPx()

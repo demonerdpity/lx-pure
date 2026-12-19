@@ -874,8 +874,9 @@ class AndroidKaraokeSession(
                     flushRecWriteBuf()
                     lastRecGen = currentGen
                     val targetBytes = positionFrames.get().coerceAtLeast(0L) * MONO_F32_BYTES
+                    // Truncate stale tail on seek-back and zero-pad on seek-forward.
+                    raf.setLength(targetBytes)
                     raf.seek(targetBytes)
-                    if (targetBytes == 0L) raf.setLength(0L)
                 }
                 if (!recording) {
                     val started = runCatching { record.startRecording() }.isSuccess
