@@ -2,6 +2,7 @@ package com.lxpure.music
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -81,12 +82,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowInsetsControllerCompat
 import com.lxpure.music.core.update.AppUpdateState
 import com.lxpure.music.data.repository.CreatePlaylistResult
 import com.lxpure.music.data.repository.LibraryRepository
 import com.lxpure.music.domain.model.AppSettings
 import com.lxpure.music.domain.model.ArtistParser
+import com.lxpure.music.domain.model.AudioQuality
+import com.lxpure.music.domain.model.DownloadRecord
 import com.lxpure.music.domain.model.DownloadStatus
 import com.lxpure.music.domain.model.LeaderboardItem
 import com.lxpure.music.domain.model.MusicSource
@@ -104,6 +108,7 @@ import com.lxpure.music.ui.discover.DiscoverScreen
 import com.lxpure.music.ui.discover.DiscoverSessionState
 import com.lxpure.music.ui.discover.OnlinePlaylistDetailScreen
 import com.lxpure.music.ui.discover.normalizeDiscoverSource
+import com.lxpure.music.ui.karaoke.MobileKaraokeScreen
 import com.lxpure.music.ui.library.CollectionDetailScreen
 import com.lxpure.music.ui.library.DownloadsDetailScreen
 import com.lxpure.music.ui.library.LibraryCollectionType
@@ -117,7 +122,10 @@ import com.lxpure.music.ui.settings.SourceManagerScreen
 import com.lxpure.music.ui.theme.FluidAmbientBackground
 import com.lxpure.music.ui.theme.LocalLxColors
 import com.lxpure.music.ui.theme.LxPureTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.Request
 import java.io.File
 
 private enum class BottomTab(val label: String, val icon: ImageVector) {
@@ -199,6 +207,7 @@ private fun LxPureRoot(container: AppContainer) {
     }
     val backStack = remember { mutableStateListOf<SubRoute>() }
     var isPlayerExpanded by remember { mutableStateOf(false) }
+    var karaokeTrack by remember { mutableStateOf<Track?>(null) }
     var showQueueSheet by remember { mutableStateOf(false) }
     var actionSheetTrack by remember { mutableStateOf<Track?>(null) }
     var addToPlaylistTrack by remember { mutableStateOf<Track?>(null) }
@@ -490,7 +499,7 @@ private fun LxPureRoot(container: AppContainer) {
         }
 
         // Dynamically sync system status bar & navigation bar icon contrast with App theme and immersive player
-        val useLightSystemBars = !lxColors.isDark && !(isPlayerExpanded && hasCurrentTrack)
+        val useLightSystemBars = !lxColors.isDark && !((isPlayerExpanded && hasCurrentTrack) || karaokeTrack != null)
         SideEffect {
             val window = (view.context as? Activity)?.window ?: return@SideEffect
             WindowInsetsControllerCompat(window, view).apply {
@@ -1054,7 +1063,8 @@ private fun LxPureRoot(container: AppContainer) {
                             }
                         },
                         onCheckUpdate = { container.appUpdateManager.checkForUpdate(manual = true) },
-                        lxAutoSync = container.lxAutoSync
+                        lxAutoSync = container.lxAutoSync,
+                        karaokeStore = container.karaokeStore
                     )
 
                     SubRoute.SourceManager -> SourceManagerScreen(
@@ -1202,6 +1212,13 @@ private fun LxPureRoot(container: AppContainer) {
                             if (isPlayerExpanded) {
                                 navigateToAlbumDetail(track)
                             }
+                        },
+                        onOpenKaraoke = {
+                            val current = playerState.currentTrack
+                            if (current != null && isPlayerExpanded) {
+                                if (playerState.isPlaying) container.playerController.togglePlayPause()
+                                karaokeTrack = current
+                            }
                         }
                     )
                     if (!isPlayerExpanded) {
@@ -1225,6 +1242,26 @@ private fun LxPureRoot(container: AppContainer) {
                 ) { data ->
                     MinimalGlassSnackbar(data = data)
                 }
+            }
+
+            karaokeTrack?.let { track ->
+                MobileKaraokeScreen(
+                    track = track,
+                    lyrics = playerState.lyrics,
+                    ambientPalette = playerState.ambientPalette,
+                    karaokeStore = container.karaokeStore,
+                    resolveAudioFile = {
+                        resolveTrackAudioFileForKaraoke(
+                            context = context,
+                            container = container,
+                            track = track,
+                            preferredQuality = settings.preferredQuality,
+                            downloadedRecords = downloads.associateBy { it.trackId }
+                        )
+                    },
+                    onShareAudioFile = { shareKaraokeAudioFile(context, it) },
+                    onClose = { karaokeTrack = null }
+                )
             }
         }
 
@@ -1428,5 +1465,95 @@ private fun MinimalBottomBar(
                 }
             }
         }
+    }
+}
+
+private suspend fun resolveTrackAudioFileForKaraoke(
+    context: Context,
+    container: AppContainer,
+    track: Track,
+    preferredQuality: AudioQuality,
+    downloadedRecords: Map<String, DownloadRecord>
+): File? = withContext(Dispatchers.IO) {
+    // 1) Completed offline download
+    val record = downloadedRecords[track.id]
+    if (record != null && record.status == DownloadStatus.COMPLETED) {
+        val path = record.filePath
+        if (!path.isNullOrBlank()) {
+            val file = File(path)
+            if (file.isFile && file.length() > 0L) return@withContext file
+        }
+    }
+
+    // 2) Local track / localUri
+    val localUri = track.localUri
+    if (!localUri.isNullOrBlank()) {
+        if (localUri.startsWith("content://")) {
+            val target = File(context.cacheDir, "karaoke_src/${track.id.hashCode()}.audio")
+            val copied = runCatching {
+                target.parentFile?.mkdirs()
+                val input = context.contentResolver.openInputStream(Uri.parse(localUri))
+                    ?: return@runCatching null
+                input.use { stream ->
+                    target.outputStream().use { output -> stream.copyTo(output) }
+                }
+                target.takeIf { it.isFile && it.length() > 0L }
+            }.getOrNull()
+            if (copied != null) return@withContext copied
+        } else {
+            val candidate = Uri.parse(localUri).path?.let { File(it) } ?: File(localUri)
+            if (candidate.isFile && candidate.length() > 0L) return@withContext candidate
+        }
+    }
+
+    // 3) Online track: reuse cached source file, otherwise resolve and stream download
+    val target = File(context.cacheDir, "karaoke_src/${track.id.hashCode()}.audio")
+    if (target.isFile && target.length() > 4096L) return@withContext target
+
+    val resolved = container.userApiManager.resolveStream(
+        track = track,
+        preferredQuality = preferredQuality,
+        allowCrossPlatformFallback = true
+    ).getOrNull() ?: return@withContext null
+
+    val request = Request.Builder()
+        .url(resolved.url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .build()
+
+    return@withContext runCatching {
+        target.parentFile?.mkdirs()
+        val partFile = File(target.parentFile, "${target.name}.part")
+        container.streamHttpClient.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            val body = resp.body ?: error("响应体为空")
+            body.byteStream().use { input ->
+                partFile.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+        if (partFile.isFile && partFile.length() > 4096L) {
+            if (target.exists()) target.delete()
+            if (!partFile.renameTo(target)) {
+                partFile.copyTo(target, overwrite = true)
+                partFile.delete()
+            }
+            target
+        } else {
+            partFile.delete()
+            null
+        }
+    }.getOrNull()
+}
+
+private fun shareKaraokeAudioFile(context: Context, file: File) {
+    runCatching {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val mime = if (file.name.endsWith(".wav", ignoreCase = true)) "audio/wav" else "audio/mp4"
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(send, "分享 K 歌作品"))
     }
 }

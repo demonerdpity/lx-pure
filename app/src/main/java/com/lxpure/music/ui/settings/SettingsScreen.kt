@@ -42,7 +42,9 @@ import com.lxpure.music.BuildConfig
 import com.lxpure.music.core.musicsdk.FormatUtils
 import com.lxpure.music.domain.model.AppSettings
 import com.lxpure.music.domain.model.AudioQuality
+import com.lxpure.music.core.karaoke.KaraokeLocalStore
 import com.lxpure.music.core.sync.LxAutoSync
+import com.lxpure.music.ui.karaoke.KaraokeSettingsRow
 import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.domain.model.UserApiRuntimeStatus
 import com.lxpure.music.domain.model.UserApiSource
@@ -69,7 +71,8 @@ internal fun SettingsScreen(
     onScanLocalMusic: () -> Unit,
     onClearCache: () -> Unit,
     onCheckUpdate: () -> Unit = {},
-    lxAutoSync: LxAutoSync
+    lxAutoSync: LxAutoSync,
+    karaokeStore: KaraokeLocalStore? = null
 ) {
     val lxColors = LocalLxColors.current
     val readyCount = sources.count { it.enabled && it.status == UserApiRuntimeStatus.READY }
@@ -313,6 +316,14 @@ internal fun SettingsScreen(
             item {
                 SettingsGroup(title = "同步") {
                     LxSyncSettingsRow(lxAutoSync)
+                }
+            }
+
+            if (karaokeStore != null) {
+                item {
+                    SettingsGroup(title = "K 歌服务（可选）") {
+                        KaraokeSettingsRow(karaokeStore)
+                    }
                 }
             }
 

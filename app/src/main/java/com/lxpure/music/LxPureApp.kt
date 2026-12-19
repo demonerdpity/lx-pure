@@ -7,6 +7,7 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.lxpure.music.core.download.DownloadManager
+import com.lxpure.music.core.karaoke.KaraokeLocalStore
 import com.lxpure.music.core.localmedia.LocalAudioArtFetcher
 import com.lxpure.music.core.localmedia.LocalMusicScanner
 import com.lxpure.music.core.musicsdk.MusicAggregator
@@ -125,6 +126,7 @@ class AppContainer(application: Application) {
         streamHttpClient = streamHttpClient
     )
     val localMusicScanner: LocalMusicScanner = LocalMusicScanner(application)
+    val karaokeStore: KaraokeLocalStore by lazy { KaraokeLocalStore(application) }
     val downloadManager: DownloadManager = DownloadManager(
         context = application,
         downloadDao = database.downloadDao(),
