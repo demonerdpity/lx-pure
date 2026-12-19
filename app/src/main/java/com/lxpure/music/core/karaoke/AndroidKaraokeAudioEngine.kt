@@ -557,6 +557,8 @@ class AndroidKaraokeSession(
     @Volatile private var playing = false
     @Volatile private var seekGeneration = 0
     private val positionFrames = AtomicLong(0L)
+    @Volatile private var clockAnchorMs: Long = 0L
+    @Volatile private var clockAnchorNs: Long = 0L
     @Volatile private var accGain = initialAccGain
     @Volatile private var origVocalGain = initialOrigVocalGain
 
@@ -568,7 +570,25 @@ class AndroidKaraokeSession(
     private var playbackBufferMs = 100L
 
     val positionMs: Long
-        get() = (positionFrames.get() * 1000L / sampleRate).coerceIn(0L, durationMs)
+        get() {
+            val writtenMs = (positionFrames.get() * 1000L / sampleRate).coerceIn(0L, durationMs)
+            if (!playing) {
+                return if (clockAnchorNs == 0L) clockAnchorMs.coerceIn(0L, durationMs) else writtenMs
+            }
+            val anchorNs = clockAnchorNs
+            if (anchorNs == 0L) return writtenMs
+            val elapsedMs = (System.nanoTime() - anchorNs) / 1_000_000L
+            var estimated = clockAnchorMs + elapsedMs
+            if (writtenMs > 0L) {
+                estimated = when {
+                    estimated > writtenMs -> writtenMs
+                    writtenMs - estimated > playbackBufferMs + 150L ->
+                        (writtenMs - playbackBufferMs).coerceAtLeast(0L)
+                    else -> estimated
+                }
+            }
+            return estimated.coerceIn(0L, durationMs)
+        }
 
     val isPlaying: Boolean
         get() = playing
@@ -587,6 +607,8 @@ class AndroidKaraokeSession(
                 seekGeneration++
                 runCatching { audioTrack?.flush() }
             }
+            clockAnchorMs = (positionFrames.get() * 1000L / sampleRate).coerceIn(0L, durationMs)
+            clockAnchorNs = System.nanoTime()
             playing = true
             runCatching { audioTrack?.play() }
             ensureThreadsLocked()
@@ -596,7 +618,12 @@ class AndroidKaraokeSession(
     fun pause() {
         synchronized(stateLock) {
             if (!playing) return
+            val pausedMs = positionMs
             playing = false
+            clockAnchorMs = pausedMs
+            clockAnchorNs = 0L
+            positionFrames.set((pausedMs * sampleRate / 1000L).coerceIn(0L, totalFrames))
+            seekGeneration++
             runCatching { audioTrack?.pause() }
             runCatching { audioTrack?.flush() }
         }
@@ -607,6 +634,8 @@ class AndroidKaraokeSession(
             if (released) return
             val targetFrame = (ms.coerceIn(0L, durationMs) * sampleRate / 1000L).coerceIn(0L, totalFrames)
             positionFrames.set(targetFrame)
+            clockAnchorMs = (targetFrame * 1000L / sampleRate).coerceIn(0L, durationMs)
+            clockAnchorNs = if (playing) System.nanoTime() else 0L
             seekGeneration++
             if (playing) {
                 audioTrack?.let { track ->
@@ -948,6 +977,8 @@ class AndroidKaraokeReviewPlayer(
     @Volatile private var playing = false
     @Volatile private var seekGeneration = 0
     private val positionFrames = AtomicLong(0L)
+    @Volatile private var clockAnchorMs: Long = 0L
+    @Volatile private var clockAnchorNs: Long = 0L
     @Volatile private var mix: KaraokeMixSettings = initialMix
 
     private var audioTrack: AudioTrack? = null
@@ -955,7 +986,25 @@ class AndroidKaraokeReviewPlayer(
     private var playbackBufferMs = 100L
 
     val positionMs: Long
-        get() = (positionFrames.get() * 1000L / sampleRate).coerceIn(0L, durationMs)
+        get() {
+            val writtenMs = (positionFrames.get() * 1000L / sampleRate).coerceIn(0L, durationMs)
+            if (!playing) {
+                return if (clockAnchorNs == 0L) clockAnchorMs.coerceIn(0L, durationMs) else writtenMs
+            }
+            val anchorNs = clockAnchorNs
+            if (anchorNs == 0L) return writtenMs
+            val elapsedMs = (System.nanoTime() - anchorNs) / 1_000_000L
+            var estimated = clockAnchorMs + elapsedMs
+            if (writtenMs > 0L) {
+                estimated = when {
+                    estimated > writtenMs -> writtenMs
+                    writtenMs - estimated > playbackBufferMs + 150L ->
+                        (writtenMs - playbackBufferMs).coerceAtLeast(0L)
+                    else -> estimated
+                }
+            }
+            return estimated.coerceIn(0L, durationMs)
+        }
 
     val isPlaying: Boolean
         get() = playing
@@ -995,6 +1044,8 @@ class AndroidKaraokeReviewPlayer(
                 seekGeneration++
                 runCatching { audioTrack?.flush() }
             }
+            clockAnchorMs = (positionFrames.get() * 1000L / sampleRate).coerceIn(0L, durationMs)
+            clockAnchorNs = System.nanoTime()
             playing = true
             runCatching { audioTrack?.play() }
             if (pumpThread == null) {
@@ -1009,7 +1060,12 @@ class AndroidKaraokeReviewPlayer(
     fun pause() {
         synchronized(stateLock) {
             if (!playing) return
+            val pausedMs = positionMs
             playing = false
+            clockAnchorMs = pausedMs
+            clockAnchorNs = 0L
+            positionFrames.set((pausedMs * sampleRate / 1000L).coerceIn(0L, totalFrames))
+            seekGeneration++
             runCatching { audioTrack?.pause() }
             runCatching { audioTrack?.flush() }
         }
@@ -1020,6 +1076,8 @@ class AndroidKaraokeReviewPlayer(
             if (released) return
             val targetFrame = (ms.coerceIn(0L, durationMs) * sampleRate / 1000L).coerceIn(0L, totalFrames)
             positionFrames.set(targetFrame)
+            clockAnchorMs = (targetFrame * 1000L / sampleRate).coerceIn(0L, durationMs)
+            clockAnchorNs = if (playing) System.nanoTime() else 0L
             seekGeneration++
             if (playing) {
                 audioTrack?.let { track ->

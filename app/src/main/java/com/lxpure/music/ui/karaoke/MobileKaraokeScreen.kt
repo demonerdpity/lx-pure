@@ -87,6 +87,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -138,6 +139,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -887,11 +889,13 @@ fun MobileKaraokeScreen(
             null
         }
         var lastEvaluatedPos = -1L
+        var lastScoreEvalNs = 0L
         var lastLineIndex = -1
         var hadStartedPlaying = false
         var frameTick = 0
 
         while (stage == KaraokeStage.SINGING && activeSession === session) {
+            val frameNanos = withFrameNanos { it }
             val pos = session.positionMs
             val dur = session.durationMs.takeIf { it > 0L } ?: singDurationMs
             val playing = session.isPlaying
@@ -901,7 +905,12 @@ fun MobileKaraokeScreen(
             if (playing) {
                 hadStartedPlaying = true
                 if (scorer != null) {
-                    if (pos != lastEvaluatedPos) {
+                    val scoreDue = pos != lastEvaluatedPos && (
+                        frameNanos - lastScoreEvalNs >= 30_000_000L ||
+                            abs(pos - lastEvaluatedPos) >= 30L
+                        )
+                    if (scoreDue) {
+                        lastScoreEvalNs = frameNanos
                         val midi = latestMidiRef.get()
                         val hit = scorer.evaluateFrame(pos, midi)
                         sungMidi = midi
@@ -916,28 +925,26 @@ fun MobileKaraokeScreen(
                             liveScore = summary.totalScore
                             liveGrade = summary.grade
                         }
-                    }
 
-                    if (!resolvedLyrics.isEmpty) {
-                        val idx = resolvedLyrics.activeIndexAt(pos + lyricOffsetMs)
-                        if (lastLineIndex >= 0 && idx > lastLineIndex && lastLineIndex < resolvedLyrics.lines.size) {
-                            val prevStart = (resolvedLyrics.lines[lastLineIndex].timeMs - lyricOffsetMs).coerceAtLeast(0L)
-                            val prevEnd = (resolvedLyrics.lines[idx].timeMs - lyricOffsetMs).coerceAtLeast(prevStart)
-                            val grade = scorer.finishLine(prevStart, prevEnd)
-                            if (grade != null) {
-                                lineGradeBadge = grade
-                                lineGradeNonce++
+                        if (!resolvedLyrics.isEmpty) {
+                            val idx = resolvedLyrics.activeIndexAt(pos + lyricOffsetMs)
+                            if (lastLineIndex >= 0 && idx > lastLineIndex && lastLineIndex < resolvedLyrics.lines.size) {
+                                val prevStart = (resolvedLyrics.lines[lastLineIndex].timeMs - lyricOffsetMs).coerceAtLeast(0L)
+                                val prevEnd = (resolvedLyrics.lines[idx].timeMs - lyricOffsetMs).coerceAtLeast(prevStart)
+                                val grade = scorer.finishLine(prevStart, prevEnd)
+                                if (grade != null) {
+                                    lineGradeBadge = grade
+                                    lineGradeNonce++
+                                }
                             }
+                            if (idx >= 0) lastLineIndex = idx
                         }
-                        if (idx >= 0) lastLineIndex = idx
                     }
                 }
             } else if (hadStartedPlaying && !isSingPaused && dur > 0L && pos >= dur - 300L) {
                 enterReviewStage(scorer, dur)
                 break
             }
-
-            delay(33L)
         }
     }
 
@@ -2492,24 +2499,6 @@ private fun KaraokeSweepLyricsView(
                         )
                     }
                 }
-            }
-        }
-
-        if (manualScrollLock) {
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 4.dp),
-                shape = RoundedCornerShape(999.dp),
-                color = Color.Black.copy(alpha = 0.55f),
-                border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.45f)),
-            ) {
-                Text(
-                    text = "点击任意歌词，从该句回退重录",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White.copy(alpha = 0.90f),
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                )
             }
         }
     }

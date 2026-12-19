@@ -88,7 +88,9 @@ private class PitchCanvasHolder {
             }
             val filteredMidi = medianMidi(midiWindow)
             smoothedMidi = filteredMidi
-            if (positionMs != lastPositionMs) {
+            if (positionMs != lastPositionMs &&
+                (trail.isEmpty() || positionMs - trail.last().positionMs >= 20L)
+            ) {
                 trail.addLast(VocalTrailPoint(positionMs, filteredMidi, hitVerdict))
                 while (trail.size > MAX_TRAIL_POINTS) {
                     trail.removeFirst()
