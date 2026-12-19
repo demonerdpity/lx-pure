@@ -163,30 +163,37 @@ class KaraokeServerClient(
         val absoluteTarget = targetFile.absoluteFile
         absoluteTarget.parentFile?.mkdirs()
         val tempFile = File(absoluteTarget.parentFile, absoluteTarget.name + ".part")
-        try {
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    val body = response.body?.string().orEmpty().take(300)
-                    throw IllegalStateException(
-                        "Karaoke 服务请求失败（HTTP ${response.code}）：$body"
-                    )
+        var lastError: Throwable? = null
+        for (attempt in 1..3) {
+            try {
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val body = response.body?.string().orEmpty().take(300)
+                        throw IllegalStateException(
+                            "Karaoke 服务请求失败（HTTP ${response.code}）：$body"
+                        )
+                    }
+                    val stream = response.body?.byteStream() ?: throw IllegalStateException("响应体为空")
+                    stream.use { input ->
+                        tempFile.outputStream().use { output -> input.copyTo(output) }
+                    }
                 }
-                val stream = response.body?.byteStream() ?: throw IllegalStateException("响应体为空")
-                stream.use { input ->
-                    tempFile.outputStream().use { output -> input.copyTo(output) }
-                }
-            }
-            if (!tempFile.renameTo(absoluteTarget)) {
-                absoluteTarget.delete()
                 if (!tempFile.renameTo(absoluteTarget)) {
-                    throw IllegalStateException("无法写入下载文件：$absoluteTarget")
+                    absoluteTarget.delete()
+                    if (!tempFile.renameTo(absoluteTarget)) {
+                        throw IllegalStateException("无法写入下载文件：$absoluteTarget")
+                    }
                 }
+                return@runCatching targetFile
+            } catch (error: Throwable) {
+                runCatching { tempFile.delete() }
+                lastError = error
+                val retryable = error is java.io.IOException && attempt < 3
+                if (!retryable) throw error
+                Thread.sleep(attempt * 1000L)
             }
-        } catch (error: Throwable) {
-            runCatching { tempFile.delete() }
-            throw error
         }
-        targetFile
+        throw lastError ?: IllegalStateException("下载伴奏资源失败：$assetName")
     }
 
     /** GET /api/v1/records?since=&limit=; returns (server_time, records). */
@@ -283,7 +290,7 @@ class KaraokeServerClient(
 
     companion object {
         private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .callTimeout(180, TimeUnit.SECONDS)

@@ -623,6 +623,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                         audioFile = audioFile,
                     ).getOrThrow()
                     var pollCount = 0
+                    var consecutivePollErrors = 0
                     while (true) {
                         val status = job.status.lowercase(Locale.ROOT)
                         if (status in setOf("done", "completed", "ready")) break
@@ -635,11 +636,23 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                         publish(0.20f + job.progress.coerceIn(0f, 1f) * 0.76f, "AI 人声分离中…")
                         delay(1500L)
                         currentCoroutineContext().ensureActive()
-                        if (job.jobId.isNotBlank()) {
-                            job = serverClient.pollJob(config, job.jobId).getOrThrow()
+                        val nextPoll = if (job.jobId.isNotBlank()) {
+                            serverClient.pollJob(config, job.jobId)
                         } else {
-                            val recheck = serverClient.checkStem(config, stemKey).getOrThrow()
-                            if (recheck.ready) break
+                            serverClient.checkStem(config, stemKey).map { recheck ->
+                                if (recheck.ready) job.copy(status = "done", progress = 1f) else job
+                            }
+                        }
+                        val polled = nextPoll.getOrNull()
+                        if (polled != null) {
+                            consecutivePollErrors = 0
+                            job = polled
+                        } else {
+                            val err = nextPoll.exceptionOrNull()
+                            if (err is CancellationException) throw err
+                            if (++consecutivePollErrors >= 3) {
+                                throw err ?: IllegalStateException("查询云端分离进度失败")
+                            }
                         }
                     }
                 }
@@ -783,6 +796,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                 ).getOrThrow()
 
                 var pollCount = 0
+                var consecutivePollErrors = 0
                 while (true) {
                     val status = job.status.lowercase(Locale.ROOT)
                     if (status in setOf("done", "completed", "ready")) break
@@ -794,11 +808,24 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                     }
                     update(0.24f + job.progress.coerceIn(0f, 1f) * 0.38f, "AI 人声分离中…")
                     delay(1500L)
-                    if (job.jobId.isNotBlank()) {
-                        job = serverClient.pollJob(config, job.jobId).getOrThrow()
+                    currentCoroutineContext().ensureActive()
+                    val nextPoll = if (job.jobId.isNotBlank()) {
+                        serverClient.pollJob(config, job.jobId)
                     } else {
-                        val recheck = serverClient.checkStem(config, stemKey).getOrThrow()
-                        if (recheck.ready) break
+                        serverClient.checkStem(config, stemKey).map { recheck ->
+                            if (recheck.ready) job.copy(status = "done", progress = 1f) else job
+                        }
+                    }
+                    val polled = nextPoll.getOrNull()
+                    if (polled != null) {
+                        consecutivePollErrors = 0
+                        job = polled
+                    } else {
+                        val err = nextPoll.exceptionOrNull()
+                        if (err is CancellationException) throw err
+                        if (++consecutivePollErrors >= 3) {
+                            throw err ?: IllegalStateException("查询云端分离进度失败")
+                        }
                     }
                 }
                 currentCoroutineContext().ensureActive()

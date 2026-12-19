@@ -1356,7 +1356,7 @@ private fun PrepareStageContent(
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("重试准备")
+                    Text("重试云端 AI")
                 }
             } else {
                 val buttonBrush = if (isReady) {
