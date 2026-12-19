@@ -1,22 +1,106 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Minimalist soundwave + snow crystal emblem -->
-    <path
-        android:fillColor="#60A5FA"
-        android:fillAlpha="0.22"
-        android:pathData="M54,24a30,30 0 1,0 0,60a30,30 0 1,0 0,-60z" />
-    <!-- 3 minimalist fluid sound bars forming a snow-crystal rhythm -->
-    <path
-        android:fillColor="#F8FAFC"
-        android:pathData="M39,46 C39,43.8 40.8,42 43,42 C45.2,42 47,43.8 47,46 L47,62 C47,64.2 45.2,66 43,66 C40.8,66 39,64.2 39,62 Z" />
-    <path
-        android:fillColor="#38BDF8"
-        android:pathData="M50,34 C50,31.8 51.8,30 54,30 C56.2,30 58,31.8 58,34 L58,74 C58,76.2 56.2,78 54,78 C51.8,78 50,76.2 50,74 Z" />
-    <path
-        android:fillColor="#F8FAFC"
-        android:pathData="M61,42 C61,39.8 62.8,38 65,38 C67.2,38 69,39.8 69,42 L69,66 C69,68.2 67.2,70 65,70 C62.8,70 61,68.2 61,66 Z" />
+
+    <!-- Layer 1: Inner-left shaded fold (B -> C) -->
+    <path android:pathData="M36.28,43.96 L49.50,66.74 A5.20,5.20 0 0,0 58.50,61.51 L45.28,38.73 A5.20,5.20 0 0,0 36.28,43.96 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="40.78"
+                android:startY="41.34"
+                android:endX="54.00"
+                android:endY="64.13"
+                android:type="linear">
+                <item android:color="#8E97A8" android:offset="0.0" />
+                <item android:color="#B8C1D1" android:offset="0.35" />
+                <item android:color="#E6EBF2" android:offset="0.78" />
+                <item android:color="#F6F8FC" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle crease shadow cast by left leg onto inner-left fold at peak B -->
+    <group>
+        <clip-path android:pathData="M36.28,43.96 L49.50,66.74 A5.20,5.20 0 0,0 58.50,61.51 L45.28,38.73 A5.20,5.20 0 0,0 36.28,43.96 Z" />
+        <path android:pathData="M36.28,43.96 L49.50,66.74 A5.20,5.20 0 0,0 58.50,61.51 L45.28,38.73 A5.20,5.20 0 0,0 36.28,43.96 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:centerX="42.05"
+                    android:centerY="43.17"
+                    android:gradientRadius="9.49"
+                    android:type="radial">
+                    <item android:color="#730B0D12" android:offset="0.0" />
+                    <item android:color="#000B0D12" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+
+    <!-- Layer 2: Left outer crisp white leg (A -> B) -->
+    <path android:pathData="M38.18,68.42 L45.77,42.82 A5.20,5.20 0 0,0 35.79,39.86 L28.20,65.46 A5.20,5.20 0 0,0 38.18,68.42 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="33.19"
+                android:startY="66.94"
+                android:endX="40.78"
+                android:endY="41.34"
+                android:type="linear">
+                <item android:color="#ECF0F6" android:offset="0.0" />
+                <item android:color="#FFFFFF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Layer 3: Inner-right white leg (C -> D) -->
+    <path android:pathData="M58.50,66.74 L71.72,43.96 A5.20,5.20 0 0,0 62.72,38.73 L49.50,61.51 A5.20,5.20 0 0,0 58.50,66.74 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="54.00"
+                android:startY="64.13"
+                android:endX="67.22"
+                android:endY="41.34"
+                android:type="linear">
+                <item android:color="#D8DFEB" android:offset="0.0" />
+                <item android:color="#F3F6FA" android:offset="0.32" />
+                <item android:color="#FFFFFF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle crease shadow cast by right blue leg onto inner-right leg at peak D -->
+    <group>
+        <clip-path android:pathData="M58.50,66.74 L71.72,43.96 A5.20,5.20 0 0,0 62.72,38.73 L49.50,61.51 A5.20,5.20 0 0,0 58.50,66.74 Z" />
+        <path android:pathData="M58.50,66.74 L71.72,43.96 A5.20,5.20 0 0,0 62.72,38.73 L49.50,61.51 A5.20,5.20 0 0,0 58.50,66.74 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:centerX="66.66"
+                    android:centerY="42.89"
+                    android:gradientRadius="9.84"
+                    android:type="radial">
+                    <item android:color="#640B1226" android:offset="0.0" />
+                    <item android:color="#000B1226" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+
+    <!-- Layer 4: Right outer vivid sky-cobalt blue accent leg (D -> E) -->
+    <path android:pathData="M62.23,42.82 L69.82,68.42 A5.20,5.20 0 0,0 79.80,65.46 L72.21,39.86 A5.20,5.20 0 0,0 62.23,42.82 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="67.22"
+                android:startY="41.34"
+                android:endX="74.81"
+                android:endY="66.94"
+                android:type="linear">
+                <item android:color="#60A5FA" android:offset="0.0" />
+                <item android:color="#3B82F6" android:offset="0.55" />
+                <item android:color="#2563EB" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
 </vector>
