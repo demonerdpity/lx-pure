@@ -442,6 +442,41 @@ class MusicAggregator(httpClient: OkHttpClient) {
         return ParsedLyrics()
     }
 
+    /** Title + primary artist query lookup for tracks without a direct platform id (e.g. local tracks). */
+    suspend fun fetchLyricsByQuery(track: Track): ParsedLyrics {
+        if (track.title.isBlank()) return ParsedLyrics()
+        val primaryArtist = ArtistParser.extractArtists(track).firstOrNull().orEmpty()
+        val query = "${track.title} $primaryArtist".trim()
+        if (query.isEmpty()) return ParsedLyrics()
+
+        suspend fun tryCandidates(candidates: List<Track>): ParsedLyrics {
+            val matched = candidates.filter { candidate ->
+                candidate.songmid.isNotBlank() && !candidate.isLocal &&
+                    (candidate.source == MusicSource.WY || candidate.source == MusicSource.TX) &&
+                    isTrackMatch(track, candidate, maxDurationDiffMs = 10_000L)
+            }.take(2)
+            for (candidate in matched) {
+                val parsed = suspendRunCatching {
+                    when (candidate.source) {
+                        MusicSource.WY -> netEase.getLyric(candidate.songmid)
+                        MusicSource.TX -> qq.getLyric(candidate.songmid)
+                        else -> ParsedLyrics()
+                    }
+                }.getOrDefault(ParsedLyrics())
+                if (!parsed.isEmpty) return parsed
+            }
+            return ParsedLyrics()
+        }
+
+        val wyLyrics = tryCandidates(
+            suspendRunCatching { netEase.search(query, 1, 5) }.getOrDefault(emptyList())
+        )
+        if (!wyLyrics.isEmpty) return wyLyrics
+        return tryCandidates(
+            suspendRunCatching { qq.search(query, 1, 5) }.getOrDefault(emptyList())
+        )
+    }
+
     suspend fun resolveCoverIfNeeded(track: Track): String? {
         if (!track.coverUrl.isNullOrBlank()) return track.coverUrl
         if (track.source == MusicSource.KW) {

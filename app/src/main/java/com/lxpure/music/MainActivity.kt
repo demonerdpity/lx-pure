@@ -95,6 +95,7 @@ import com.lxpure.music.domain.model.DownloadStatus
 import com.lxpure.music.domain.model.LeaderboardItem
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.OnlinePlaylist
+import com.lxpure.music.domain.model.ParsedLyrics
 import com.lxpure.music.domain.model.PlaybackQueueSource
 import com.lxpure.music.domain.model.QueueSourceType
 import com.lxpure.music.domain.model.Track
@@ -122,6 +123,7 @@ import com.lxpure.music.ui.settings.SourceManagerScreen
 import com.lxpure.music.ui.theme.FluidAmbientBackground
 import com.lxpure.music.ui.theme.LocalLxColors
 import com.lxpure.music.ui.theme.LxPureTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -1258,6 +1260,31 @@ private fun LxPureRoot(container: AppContainer) {
                             preferredQuality = settings.preferredQuality,
                             downloadedRecords = downloads.associateBy { it.trackId }
                         )
+                    },
+                    resolveLyrics = {
+                        val current = playerState.lyrics
+                        if (!current.isEmpty) {
+                            current
+                        } else {
+                            val direct = try {
+                                container.musicAggregator.fetchLyrics(track)
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (_: Throwable) {
+                                ParsedLyrics()
+                            }
+                            if (!direct.isEmpty) {
+                                direct
+                            } else {
+                                try {
+                                    container.musicAggregator.fetchLyricsByQuery(track)
+                                } catch (cancel: CancellationException) {
+                                    throw cancel
+                                } catch (_: Throwable) {
+                                    ParsedLyrics()
+                                }
+                            }
+                        }
                     },
                     onShareAudioFile = { shareKaraokeAudioFile(context, it) },
                     onClose = { karaokeTrack = null }

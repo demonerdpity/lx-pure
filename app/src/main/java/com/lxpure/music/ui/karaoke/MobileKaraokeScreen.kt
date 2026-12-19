@@ -176,6 +176,7 @@ fun MobileKaraokeScreen(
     ambientPalette: AmbientPalette,
     karaokeStore: KaraokeLocalStore,
     resolveAudioFile: suspend () -> File?,
+    resolveLyrics: (suspend () -> ParsedLyrics)? = null,
     onShareAudioFile: (File) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
@@ -190,6 +191,11 @@ fun MobileKaraokeScreen(
 
     val songKey = remember(track.title, track.artist) { karaokeSongKey(track.title, track.artist) }
     val stemKey = remember(songKey, track.durationMs) { karaokeStemKey(songKey, track.durationMs) }
+
+    var resolvedLyrics by remember(track.id) { mutableStateOf(lyrics) }
+    LaunchedEffect(lyrics) {
+        if (!lyrics.isEmpty) resolvedLyrics = lyrics
+    }
 
     var stage by remember { mutableStateOf(KaraokeStage.PREPARE) }
 
@@ -483,6 +489,20 @@ fun MobileKaraokeScreen(
         prepareProgress = 0.06f
         prepareStep = "正在检测音频输出设备与延迟…"
 
+        val lyricsResolver = resolveLyrics
+        if (resolvedLyrics.isEmpty && lyricsResolver != null) {
+            launch {
+                val fetched = try {
+                    withContext(Dispatchers.IO) { lyricsResolver() }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Throwable) {
+                    ParsedLyrics()
+                }
+                if (!fetched.isEmpty) resolvedLyrics = fetched
+            }
+        }
+
         val detected = AndroidLatencyDetector.detectActiveOutputDevice(audioManager)
         activeDevice = detected
         val localLatency = withContext(Dispatchers.IO) {
@@ -724,8 +744,17 @@ fun MobileKaraokeScreen(
     }
 
     // Stage 2: 30fps singing loop for position, scoring, line grade bubble & auto-finish.
-    val activeScorer = remember(sessionNonce, preparedAssets) {
-        preparedAssets?.let { KaraokeScorer(it.pitchTrack) }
+    val firstLyricTimeMs = resolvedLyrics.lines.firstOrNull()?.timeMs
+    val effectiveBars = remember(preparedAssets, firstLyricTimeMs) {
+        val bars = preparedAssets?.pitchTrack?.bars.orEmpty()
+        if (firstLyricTimeMs == null) {
+            bars
+        } else {
+            bars.filter { it.endMs >= firstLyricTimeMs - 400L }
+        }
+    }
+    val activeScorer = remember(sessionNonce, preparedAssets, effectiveBars) {
+        preparedAssets?.let { KaraokeScorer(it.pitchTrack.copy(bars = effectiveBars)) }
     }
     LaunchedEffect(stage, sessionNonce) {
         if (stage != KaraokeStage.SINGING) return@LaunchedEffect
@@ -762,11 +791,11 @@ fun MobileKaraokeScreen(
                     }
                 }
 
-                if (!lyrics.isEmpty) {
-                    val idx = lyrics.activeIndexAt(pos + lyricOffsetMs)
-                    if (lastLineIndex >= 0 && idx > lastLineIndex && lastLineIndex < lyrics.lines.size) {
-                        val prevStart = (lyrics.lines[lastLineIndex].timeMs - lyricOffsetMs).coerceAtLeast(0L)
-                        val prevEnd = (lyrics.lines[idx].timeMs - lyricOffsetMs).coerceAtLeast(prevStart)
+                if (!resolvedLyrics.isEmpty) {
+                    val idx = resolvedLyrics.activeIndexAt(pos + lyricOffsetMs)
+                    if (lastLineIndex >= 0 && idx > lastLineIndex && lastLineIndex < resolvedLyrics.lines.size) {
+                        val prevStart = (resolvedLyrics.lines[lastLineIndex].timeMs - lyricOffsetMs).coerceAtLeast(0L)
+                        val prevEnd = (resolvedLyrics.lines[idx].timeMs - lyricOffsetMs).coerceAtLeast(prevStart)
                         val grade = scorer.finishLine(prevStart, prevEnd)
                         if (grade != null) {
                             lineGradeBadge = grade
@@ -982,15 +1011,15 @@ fun MobileKaraokeScreen(
                 }
 
                 KaraokeStage.SINGING -> {
-                    val pitchBars = preparedAssets?.pitchTrack?.bars.orEmpty()
-                    val firstLyricMs = lyrics.lines.firstOrNull()?.timeMs ?: 0L
+                    val pitchBars = effectiveBars
+                    val firstLyricMs = resolvedLyrics.lines.firstOrNull()?.timeMs ?: 0L
                     val canSkipIntro = firstLyricMs > 5000L &&
                         singPositionMs < firstLyricMs - 2500L &&
                         countdownValue == null
 
                     SingingStageContent(
                         bars = pitchBars,
-                        lyrics = lyrics,
+                        lyrics = resolvedLyrics,
                         positionMs = singPositionMs,
                         sungMidi = sungMidi,
                         hitVerdict = hitVerdict,
@@ -1212,6 +1241,11 @@ private fun PrepareStageContent(
     onDeleteRecord: (KaraokeRecord) -> Unit,
 ) {
     val isReady = preparedAssets != null && prepareError == null
+    val offlineNotice = if (preparedAssets?.stemSource == StemSource.LOCAL) {
+        "当前为本地离线伴奏，配置「设置 → K 歌服务」可解锁云端 AI 精准人声分离"
+    } else {
+        null
+    }
 
     Column(
         modifier = Modifier
@@ -1282,6 +1316,15 @@ private fun PrepareStageContent(
                     text = notice,
                     style = MaterialTheme.typography.labelMedium,
                     color = GoldAccent,
+                )
+            }
+
+            offlineNotice?.let { notice ->
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = notice,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.68f),
                 )
             }
 
