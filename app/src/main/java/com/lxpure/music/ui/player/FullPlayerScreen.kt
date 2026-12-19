@@ -1,13 +1,10 @@
 package com.lxpure.music.ui.player
 
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -37,6 +34,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -87,9 +86,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -169,7 +170,9 @@ fun FullPlayerScreen(
     onSelectSource: (String) -> Unit = {},
     onSwitchAlternateSource: () -> Unit = {},
     isExpanded: Boolean = true,
-    onArtistClick: (String) -> Unit = {}
+    onArtistClick: (String) -> Unit = {},
+    onSeekLyric: (Long) -> Unit = onSeek,
+    onAlbumClick: (Track) -> Unit = {}
 ) {
     val track = state.currentTrack ?: return
     val liveProgress by progressFlow.collectAsState()
@@ -177,7 +180,8 @@ fun FullPlayerScreen(
     val activeLyricIndex = remember(state.lyrics, liveProgress.positionMs) {
         state.lyrics.activeIndexAt(liveProgress.positionMs)
     }
-    var showLyrics by remember { mutableStateOf(false) }
+    val pagerState = rememberPagerState(initialPage = 2, pageCount = { 3 })
+    val scope = rememberCoroutineScope()
     var showTranslation by remember(showTranslationDefault) { mutableStateOf(showTranslationDefault) }
     var showQualitySheet by remember { mutableStateOf(false) }
     var showSleepSheet by remember { mutableStateOf(false) }
@@ -316,84 +320,119 @@ fun FullPlayerScreen(
                 }
             }
 
-            // Center Stage: Seamless toggle between Floating Cover & Immersive Lyrics
-            Box(
+            // Lightweight 3-page tab indicator: 专辑/作者 · 歌词 · 封面
+            Row(
+                modifier = Modifier
+                    .padding(top = 6.dp, bottom = 4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.White.copy(alpha = 0.08f))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                listOf("专辑/作者", "歌词", "封面").forEachIndexed { index, label ->
+                    val selected = pagerState.currentPage == index
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(if (selected) Color.White.copy(alpha = 0.16f) else Color.Transparent)
+                            .clickable(role = Role.Button) {
+                                scope.launch { pagerState.animateScrollToPage(index) }
+                            }
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                            ),
+                            color = if (selected) Color.White else Color.White.copy(alpha = 0.52f),
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            // Center Stage: 3 pages swipeable left→right: 专辑/作者 → 歌词 → 封面
+            HorizontalPager(
+                state = pagerState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                contentAlignment = Alignment.Center
-            ) {
-                AnimatedContent(
-                    targetState = showLyrics,
-                    transitionSpec = { fadeIn() togetherWith fadeOut() },
-                    label = "coverLyricSwitch"
-                ) { lyricsVisible ->
-                    if (!lyricsVisible) {
-                        BoxWithConstraints(
+                beyondViewportPageCount = 1
+            ) { page ->
+                when (page) {
+                    0 -> PlayerAlbumArtistPage(
+                        track = track,
+                        state = state,
+                        preferredQuality = preferredQuality,
+                        onAlbumClick = onAlbumClick,
+                        onArtistClick = onArtistClick,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    1 -> ImmersiveLyricsView(
+                        state = state,
+                        activeIdx = activeLyricIndex,
+                        showTranslation = showTranslation,
+                        onSeekTo = onSeekLyric,
+                        onTapEmpty = { scope.launch { pagerState.animateScrollToPage(2) } },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    else -> BoxWithConstraints(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val artSize = minOf(
+                            maxWidth * 0.84f,
+                            (maxHeight - 54.dp).coerceAtLeast(110.dp)
+                        )
+                        val teaserGap = if (maxHeight < 280.dp) 12.dp else 24.dp
+                        Column(
                             modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
                         ) {
-                            val artSize = minOf(
-                                maxWidth * 0.84f,
-                                (maxHeight - 54.dp).coerceAtLeast(110.dp)
-                            )
-                            val teaserGap = if (maxHeight < 280.dp) 12.dp else 24.dp
-                            Column(
-                                modifier = Modifier.fillMaxSize(),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(artSize)
-                                        .scale(artworkScale)
-                                        .shadow(
-                                            elevation = 32.dp,
-                                            shape = RoundedCornerShape(26.dp),
-                                            ambientColor = Color.Black.copy(alpha = 0.65f),
-                                            spotColor = Color.Black.copy(alpha = 0.65f)
-                                        )
-                                        .clickable(
-                                            interactionSource = remember { MutableInteractionSource() },
-                                            indication = null
-                                        ) { showLyrics = true }
-                                ) {
-                                    AlbumArtwork(
-                                        url = track.coverUrl,
-                                        contentDescription = track.title,
-                                        size = 340.dp,
-                                        cornerRadius = 26.dp,
-                                        modifier = Modifier.fillMaxSize()
+                            Box(
+                                modifier = Modifier
+                                    .size(artSize)
+                                    .scale(artworkScale)
+                                    .shadow(
+                                        elevation = 32.dp,
+                                        shape = RoundedCornerShape(26.dp),
+                                        ambientColor = Color.Black.copy(alpha = 0.65f),
+                                        spotColor = Color.Black.copy(alpha = 0.65f)
                                     )
-                                }
-
-                                Spacer(Modifier.height(teaserGap))
-
-                                // Live single-line lyric teaser right under the cover
-                                val currentLine = state.lyrics.lines.getOrNull(activeLyricIndex)?.text
-                                Text(
-                                    text = currentLine ?: if (state.isLoadingLyrics) "正在匹配歌词…" else "轻点封面查看沉浸歌词",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = Color.White.copy(alpha = if (currentLine != null) 0.84f else 0.50f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { showLyrics = true }
-                                        .padding(horizontal = 8.dp)
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null
+                                    ) { scope.launch { pagerState.animateScrollToPage(1) } }
+                            ) {
+                                AlbumArtwork(
+                                    url = track.coverUrl,
+                                    contentDescription = track.title,
+                                    size = 340.dp,
+                                    cornerRadius = 26.dp,
+                                    modifier = Modifier.fillMaxSize()
                                 )
                             }
+
+                            Spacer(Modifier.height(teaserGap))
+
+                            // Live single-line lyric teaser right under the cover
+                            val currentLine = state.lyrics.lines.getOrNull(activeLyricIndex)?.text
+                            Text(
+                                text = currentLine ?: if (state.isLoadingLyrics) "正在匹配歌词…" else "轻点封面查看沉浸歌词",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White.copy(alpha = if (currentLine != null) 0.84f else 0.50f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { scope.launch { pagerState.animateScrollToPage(1) } }
+                                    .padding(horizontal = 8.dp)
+                            )
                         }
-                    } else {
-                        ImmersiveLyricsView(
-                            state = state,
-                            activeIdx = activeLyricIndex,
-                            showTranslation = showTranslation,
-                            onSeekTo = onSeek,
-                            onTapEmpty = { showLyrics = false },
-                            modifier = Modifier.fillMaxSize()
-                        )
                     }
                 }
             }
@@ -429,8 +468,10 @@ fun FullPlayerScreen(
                         rawArtist = track.artist,
                         structuredArtists = track.artistNames,
                         album = track.album,
+                        albumTrack = track,
                         onArtistClick = onArtistClick,
-                        onOpenArtistPicker = handleOpenArtistPicker
+                        onOpenArtistPicker = handleOpenArtistPicker,
+                        onAlbumClick = onAlbumClick
                     )
                 }
 
@@ -597,11 +638,19 @@ fun FullPlayerScreen(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = { showLyrics = !showLyrics }) {
+                IconButton(onClick = {
+                    scope.launch {
+                        if (pagerState.currentPage == 1) {
+                            pagerState.animateScrollToPage(2)
+                        } else {
+                            pagerState.animateScrollToPage(1)
+                        }
+                    }
+                }) {
                     Icon(
                         imageVector = Icons.Rounded.Lyrics,
                         contentDescription = "歌词",
-                        tint = if (showLyrics) Color.White else Color.White.copy(alpha = 0.55f),
+                        tint = if (pagerState.currentPage == 1) Color.White else Color.White.copy(alpha = 0.55f),
                         modifier = Modifier.size(22.dp)
                     )
                 }
@@ -931,6 +980,12 @@ fun FullPlayerScreen(
     }
 }
 
+private fun isValidAlbumName(album: String): Boolean {
+    val trimmed = album.replace(Regex("[\\r\\n]+"), " ").trim()
+    if (trimmed.isEmpty()) return false
+    return trimmed.lowercase() !in setOf("未知专辑", "未知", "无专辑", "空", "null", "none", "unknown", "unknown album")
+}
+
 @Composable
 private fun PlayerArtistAlbumRow(
     rawArtist: String,
@@ -938,6 +993,8 @@ private fun PlayerArtistAlbumRow(
     album: String,
     onArtistClick: (String) -> Unit,
     onOpenArtistPicker: (List<String>) -> Unit,
+    albumTrack: Track? = null,
+    onAlbumClick: (Track) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val artists = remember(rawArtist, structuredArtists) {
@@ -1149,13 +1206,23 @@ private fun PlayerArtistAlbumRow(
                 }
 
                 if (plan.showAlbum && trimmedAlbum.isNotEmpty()) {
+                    val targetTrack = albumTrack
+                    val albumClickModifier = if (targetTrack != null && isValidAlbumName(trimmedAlbum)) {
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) { onAlbumClick(targetTrack) }
+                    } else {
+                        Modifier
+                    }
                     Text(
                         text = " · $trimmedAlbum",
                         style = albumStyle,
                         color = Color.White.copy(alpha = 0.52f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .then(albumClickModifier)
                     )
                 }
             }
@@ -1268,13 +1335,23 @@ private fun PlayerArtistAlbumRow(
                         }
                     }
                 } else if (plan.showAlbum && trimmedAlbum.isNotEmpty()) {
+                    val targetTrack = albumTrack
+                    val albumClickModifier = if (targetTrack != null && isValidAlbumName(trimmedAlbum)) {
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) { onAlbumClick(targetTrack) }
+                    } else {
+                        Modifier
+                    }
                     Text(
                         text = " · $trimmedAlbum",
                         style = albumStyle,
                         color = Color.White.copy(alpha = 0.52f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .then(albumClickModifier)
                     )
                 }
             }
@@ -1477,6 +1554,284 @@ private fun MinimalCapsuleProgressBar(
                     .background(Color.White.copy(alpha = if (isDragging) 1.0f else 0.92f))
             )
         }
+    }
+}
+
+@Composable
+private fun PlayerAlbumArtistPage(
+    track: Track,
+    state: PlayerState,
+    preferredQuality: AudioQuality,
+    onAlbumClick: (Track) -> Unit,
+    onArtistClick: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val artists = remember(track.artist, track.artistNames) {
+        ArtistParser.extractArtists(track)
+    }
+    val albumName = remember(track.album) {
+        track.album.replace(Regex("[\\r\\n]+"), " ").trim()
+    }
+    val hasValidAlbum = isValidAlbumName(albumName)
+    val providerName = state.activeProviderName ?: track.source.displayName
+    val qualityLabel = state.activeQualityBadge ?: preferredQuality.label
+    val artistSummary = artists.joinToString(" / ").ifBlank {
+        ArtistParser.fallbackDisplayName(track.artist)
+    }
+    val credits = remember(state.lyrics) {
+        val creditKeywords = listOf("作词", "作曲", "编曲", "制作人", "混音", "录音", "母带", "词", "曲")
+        state.lyrics.lines.take(14).mapNotNull { line ->
+            val text = line.text.replace(Regex("[\\r\\n]+"), " ").trim()
+            if (text.isEmpty()) return@mapNotNull null
+            val sep = text.indexOfFirst { it == ':' || it == '：' }
+            if (sep <= 0) return@mapNotNull null
+            val role = text.substring(0, sep).trim()
+            val value = text.substring(sep + 1).trim()
+            if (role.isEmpty() || value.isEmpty()) return@mapNotNull null
+            if (creditKeywords.none { role.contains(it) }) return@mapNotNull null
+            role to value
+        }.distinct().take(8)
+    }
+    val cardShape = RoundedCornerShape(20.dp)
+
+    Column(
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
+            .padding(top = 10.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Album card
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+                .background(Color.White.copy(alpha = 0.10f))
+                .border(1.dp, Color.White.copy(alpha = 0.14f), cardShape)
+                .then(
+                    if (hasValidAlbum) {
+                        Modifier.clickable(role = Role.Button) { onAlbumClick(track) }
+                    } else {
+                        Modifier
+                    }
+                )
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            AlbumArtwork(
+                url = track.coverUrl,
+                contentDescription = albumName.ifBlank { track.title },
+                size = 68.dp,
+                cornerRadius = 14.dp,
+                modifier = Modifier.size(68.dp)
+            )
+            Spacer(Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "所属专辑",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.52f)
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = albumName.ifBlank { "未知专辑" },
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = "$artistSummary · $providerName",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.60f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (hasValidAlbum) {
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = "查看专辑详情",
+                    tint = Color.White.copy(alpha = 0.55f),
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
+        // Artist / Author card
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+                .background(Color.White.copy(alpha = 0.10f))
+                .border(1.dp, Color.White.copy(alpha = 0.14f), cardShape)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = "歌手 / 作者",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = Color.White.copy(alpha = 0.72f)
+            )
+            if (artists.isEmpty()) {
+                Text(
+                    text = artistSummary,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = Color.White.copy(alpha = 0.72f),
+                    modifier = Modifier.padding(vertical = 6.dp)
+                )
+            } else {
+                artists.forEach { artist ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(role = Role.Button) { onArtistClick(artist) }
+                            .padding(horizontal = 2.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = artist.trim().take(1).uppercase(),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White.copy(alpha = 0.90f)
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = artist,
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "点击搜索该歌手的全部歌曲",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.46f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = "搜索歌手 $artist",
+                            tint = Color.White.copy(alpha = 0.55f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Credits card (shown only when matched lyric header lines exist)
+        if (credits.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(cardShape)
+                    .background(Color.White.copy(alpha = 0.10f))
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), cardShape)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "创作人员",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = Color.White.copy(alpha = 0.72f)
+                )
+                credits.chunked(2).forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rowItems.forEach { (role, value) ->
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.White.copy(alpha = 0.07f))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = role,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.48f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = value,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                    color = Color.White.copy(alpha = 0.88f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        if (rowItems.size == 1) {
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Track info card
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+                .background(Color.White.copy(alpha = 0.10f))
+                .border(1.dp, Color.White.copy(alpha = 0.14f), cardShape)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = "曲目信息",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = Color.White.copy(alpha = 0.72f)
+            )
+            Spacer(Modifier.height(4.dp))
+            val durationMs = track.durationMs.takeIf { it > 0L } ?: state.durationMs
+            TrackInfoRow("曲名", track.title)
+            TrackInfoRow("时长", if (durationMs > 0L) formatTime(durationMs) else "未知")
+            TrackInfoRow("音源", providerName)
+            TrackInfoRow("音质", qualityLabel)
+        }
+    }
+}
+
+@Composable
+private fun TrackInfoRow(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.White.copy(alpha = 0.48f),
+            modifier = Modifier.width(52.dp)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+            color = Color.White.copy(alpha = 0.90f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 

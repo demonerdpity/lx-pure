@@ -28,7 +28,6 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
-import androidx.palette.graphics.Palette
 import coil.ImageLoader
 import coil.request.CachePolicy
 import coil.request.ImageRequest
@@ -49,6 +48,7 @@ import com.lxpure.music.domain.model.PlaybackQueueSource
 import com.lxpure.music.domain.model.RepeatMode
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.domain.model.UserApiRuntimeStatus
+import com.lxpure.music.ui.theme.extractAmbientPalette
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -2655,16 +2655,23 @@ class PlayerController private constructor(
         }
     }
 
-    fun seekTo(positionMs: Long) {
-        if (isAwaitingMediaLoad) return
-        val clamped = positionMs.coerceAtLeast(0L)
+    fun seekTo(positionMs: Long, playImmediately: Boolean = false) {
+        val ctrl = mediaController
+        val effectiveDuration = ctrl?.duration?.takeIf { it > 0L } ?: _state.value.durationMs
+        val clamped = positionMs.coerceAtLeast(0L).let { pos ->
+            if (effectiveDuration > 1_000L) {
+                pos.coerceIn(0L, (effectiveDuration - 400L).coerceAtLeast(0L))
+            } else {
+                pos
+            }
+        }
         pendingResumePositionMs = clamped
         val pending = pendingNetworkRecovery
         if (pending != null && pending.trackId == _state.value.currentTrack?.id) {
             pendingNetworkRecovery = pending.copy(resumePositionMs = clamped)
         }
-        val ctrl = mediaController
-        val canSeekActiveItem = ctrl != null &&
+        val canSeekActiveItem = !isAwaitingMediaLoad &&
+            ctrl != null &&
             ctrl.isConnected &&
             ctrl.mediaItemCount > 0 &&
             ctrl.playerError == null &&
@@ -2672,7 +2679,20 @@ class PlayerController private constructor(
             ctrl.playbackState != Player.STATE_ENDED &&
             ctrl.currentMediaItem?.mediaId == activeExpectedMediaId
         if (canSeekActiveItem) {
-            ctrl!!.seekTo(clamped)
+            val activeCtrl = ctrl!!
+            activeCtrl.seekTo(clamped)
+            if (playImmediately && (!activeCtrl.playWhenReady || !activeCtrl.isPlaying)) {
+                activeCtrl.play()
+            }
+        } else if (playImmediately && !isAwaitingMediaLoad) {
+            val idx = _state.value.currentIndex
+            if (idx in _state.value.queue.indices) {
+                _progress.update { it.copy(positionMs = clamped) }
+                _state.update { it.copy(positionMs = clamped) }
+                persistCursorAsync(force = true)
+                loadAndPlayIndex(idx, resumePositionMs = clamped)
+                return
+            }
         }
         _progress.update { it.copy(positionMs = clamped) }
         _state.update { it.copy(positionMs = clamped) }
@@ -4014,7 +4034,7 @@ class PlayerController private constructor(
                     .data(coverUrl)
                     .allowHardware(false)
                     .memoryCachePolicy(CachePolicy.DISABLED)
-                    .size(96)
+                    .size(144)
                     .build()
                 val result = imageLoader.execute(request) as? SuccessResult
                 (result?.drawable as? BitmapDrawable)?.bitmap
@@ -4023,58 +4043,26 @@ class PlayerController private constructor(
             } catch (_: Throwable) {
                 null
             }
-            if (!isActive || bitmap == null) return@launch
+            if (!isActive) return@launch
 
-            val palette = withContext(Dispatchers.Default) {
-                runCatching { Palette.from(bitmap).maximumColorCount(12).generate() }.getOrNull()
+            val palette = if (bitmap != null) {
+                withContext(Dispatchers.Default) {
+                    runCatching { extractAmbientPalette(bitmap) }.getOrNull()
+                }
+            } else {
+                null
             }
-            if (!isActive || palette == null) return@launch
+            if (!isActive) return@launch
             if (_state.value.currentTrack?.coverUrl != coverUrl) return@launch
 
-            val primaryInt = clampAmbientLightness(
-                palette.getDarkVibrantColor(
-                    palette.getDarkMutedColor(
-                        palette.getDominantColor(0xFF1E3A5F.toInt())
-                    )
-                ),
-                minL = 0.12f,
-                maxL = 0.34f
-            )
-            val secondaryInt = clampAmbientLightness(
-                palette.getMutedColor(
-                    palette.getDarkMutedColor(0xFF312E81.toInt())
-                ),
-                minL = 0.12f,
-                maxL = 0.34f
-            )
-            val accentInt = clampAmbientLightness(
-                palette.getVibrantColor(
-                    palette.getLightVibrantColor(0xFF38BDF8.toInt())
-                ),
-                minL = 0.62f,
-                maxL = 0.78f
-            )
             _state.update {
                 if (it.currentTrack?.coverUrl != coverUrl) {
                     it
                 } else {
-                    it.copy(
-                        ambientPalette = AmbientPalette(
-                            primary = Color(primaryInt),
-                            secondary = Color(secondaryInt),
-                            accent = Color(accentInt)
-                        )
-                    )
+                    it.copy(ambientPalette = palette ?: AmbientPalette())
                 }
             }
         }
-    }
-
-    private fun clampAmbientLightness(colorInt: Int, minL: Float, maxL: Float): Int {
-        val hsl = FloatArray(3)
-        androidx.core.graphics.ColorUtils.colorToHSL(colorInt, hsl)
-        hsl[2] = hsl[2].coerceIn(minL, maxL)
-        return androidx.core.graphics.ColorUtils.HSLToColor(hsl)
     }
 
     private fun startProgressTicker() {

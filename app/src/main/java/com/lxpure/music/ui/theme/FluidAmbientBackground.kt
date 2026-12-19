@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import com.lxpure.music.core.player.AmbientPalette
 import kotlin.math.PI
 import kotlin.math.cos
@@ -46,17 +47,17 @@ fun FluidAmbientBackground(
 
     val primaryState = animateColorAsState(
         targetValue = palette.primary,
-        animationSpec = tween(durationMillis = 900),
+        animationSpec = tween(durationMillis = 1100),
         label = "ambientPrimary"
     )
     val secondaryState = animateColorAsState(
         targetValue = palette.secondary,
-        animationSpec = tween(durationMillis = 900),
+        animationSpec = tween(durationMillis = 1100),
         label = "ambientSecondary"
     )
     val accentState = animateColorAsState(
         targetValue = palette.accent,
-        animationSpec = tween(durationMillis = 900),
+        animationSpec = tween(durationMillis = 1100),
         label = "ambientAccent"
     )
 
@@ -86,7 +87,7 @@ fun FluidAmbientBackground(
             )
         )
     }
-    val nonImmersiveAlpha = if (lxColors.isDark) 0.24f else 0.12f
+    val nonImmersiveAlpha = if (lxColors.isDark) 0.18f else 0.08f
 
     Canvas(modifier = modifier.fillMaxSize()) {
         drawRect(color = baseColor)
@@ -111,6 +112,11 @@ fun FluidAmbientBackground(
                 x = w * (0.32f + 0.16f * sin(phase + 1.4f)),
                 y = h * (0.86f + 0.07f * cos(phase + 1.4f))
             )
+            val orb4 = Offset(
+                x = w * (0.72f + 0.15f * cos(-phase * 0.8f + 0.6f)),
+                y = h * (0.28f + 0.11f * sin(-phase * 0.9f + 0.4f))
+            )
+            val glimmer = lerp(secondary, accent, 0.55f)
 
             drawCircle(
                 brush = Brush.radialGradient(
@@ -138,6 +144,15 @@ fun FluidAmbientBackground(
                 ),
                 center = orb3,
                 radius = w * 0.95f
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(glimmer.copy(alpha = 0.30f), Color.Transparent),
+                    center = orb4,
+                    radius = w * 0.82f
+                ),
+                center = orb4,
+                radius = w * 0.82f
             )
             // Soft dark scrim to keep white text and lyrics effortlessly legible even on bright covers
             drawRect(brush = immersiveScrim)

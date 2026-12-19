@@ -12,6 +12,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -190,6 +191,65 @@ class NetEaseProvider(private val httpClient: OkHttpClient) {
 
             PlaylistDetailResult(meta.copy(trackCount = finalTracks.size), finalTracks)
         }
+    }
+
+    suspend fun getAlbumDetail(albumId: String): PlaylistDetailResult? = withContext(Dispatchers.IO) {
+        suspendRunCatching {
+            val cleanId = albumId.trim()
+            if (cleanId.isEmpty()) return@suspendRunCatching null
+            val body = getStringWithReferer("https://music.163.com/api/album/$cleanId")
+                ?: return@suspendRunCatching null
+            val root = json.parseToJsonElement(body).asJsonObjectOrNull() ?: return@suspendRunCatching null
+            val album = root["album"].asJsonObjectOrNull() ?: return@suspendRunCatching null
+            val songs = root["songs"].asJsonArrayOrNull() ?: return@suspendRunCatching null
+            if (songs.isEmpty()) return@suspendRunCatching null
+
+            val albumName = album["name"].asStringOrNull().orEmpty()
+            val coverUrl = album["picUrl"].asStringOrNull().orEmpty().replace("http://", "https://")
+            val albumArtist = album["artist"].asJsonObjectOrNull()?.get("name").asStringOrNull().orEmpty()
+            val albumDescription = album["description"].asStringOrNull().orEmpty()
+
+            val tracks = songs.mapNotNull { el ->
+                runCatching {
+                    val song = el.asJsonObjectOrNull() ?: return@mapNotNull null
+                    val normalized = if (song["ar"] == null) {
+                        val albumElement = song["album"] ?: buildJsonObject {
+                            put("name", albumName)
+                            put("picUrl", coverUrl)
+                            put("id", cleanId)
+                        }
+                        JsonObject(buildMap<String, JsonElement> {
+                            putAll(song)
+                            song["artists"]?.let { put("ar", it) }
+                            put("al", albumElement)
+                            song["duration"]?.let { put("dt", it) }
+                        })
+                    } else {
+                        song
+                    }
+                    parseSongObj(normalized, song["privilege"].asJsonObjectOrNull())?.let { parsed ->
+                        parsed.copy(
+                            album = parsed.album.ifBlank { albumName },
+                            albumId = parsed.albumId ?: cleanId,
+                            coverUrl = parsed.coverUrl ?: coverUrl.takeIf { it.isNotBlank() }
+                        )
+                    }
+                }.getOrNull()
+            }
+            if (tracks.isEmpty()) return@suspendRunCatching null
+
+            val meta = OnlinePlaylist(
+                id = cleanId,
+                name = albumName.ifBlank { "专辑" },
+                coverUrl = coverUrl.ifBlank { tracks.firstNotNullOfOrNull { it.coverUrl }.orEmpty() },
+                author = albumArtist.ifBlank { tracks.firstOrNull()?.artist.orEmpty() },
+                playCount = "",
+                description = albumDescription,
+                trackCount = tracks.size,
+                source = MusicSource.WY
+            )
+            PlaylistDetailResult(meta, tracks)
+        }.getOrNull()
     }
 
     private suspend fun fetchPlaylistDetailRoot(playlistId: String): JsonObject {

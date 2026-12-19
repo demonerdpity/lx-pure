@@ -131,6 +131,7 @@ private sealed interface SubRoute {
     data class UserPlaylistDetail(val playlistId: Long) : SubRoute
     data class OnlinePlaylistDetail(val playlist: OnlinePlaylist) : SubRoute
     data class LeaderboardDetail(val board: LeaderboardItem) : SubRoute
+    data class AlbumDetail(val track: Track) : SubRoute
     data object Settings : SubRoute
     data object SourceManager : SubRoute
 }
@@ -368,6 +369,17 @@ private fun LxPureRoot(container: AppContainer) {
         activeTab = BottomTab.SEARCH
         val nextId = ++searchRequestSeq
         pendingSearchRequest = PendingSearchRequest(id = nextId, query = trimmed)
+    }
+
+    fun navigateToAlbumDetail(track: Track) {
+        isPlayerExpanded = false
+        showQueueSheet = false
+        actionSheetTrack = null
+        addToPlaylistTrack = null
+        val target = SubRoute.AlbumDetail(track)
+        if (backStack.lastOrNull() != target) {
+            backStack.add(target)
+        }
     }
 
     fun triggerLocalScan() {
@@ -954,6 +966,69 @@ private fun LxPureRoot(container: AppContainer) {
                         onTrackMore = { actionSheetTrack = it }
                     )
 
+                    is SubRoute.AlbumDetail -> {
+                        val albumTrack = topRoute.track
+                        val albumKey = albumTrack.albumMid.orEmpty().ifBlank {
+                            albumTrack.albumId.orEmpty().ifBlank { albumTrack.album }
+                        }
+                        OnlinePlaylistDetailScreen(
+                            loadKey = "album_${albumTrack.source.code}_$albumKey",
+                            title = albumTrack.album.ifBlank { albumTrack.title },
+                            coverUrl = albumTrack.coverUrl,
+                            loadDetail = {
+                                container.musicAggregator.getAlbumDetail(
+                                    albumTrack,
+                                    localTracks + favorites + recentHistory
+                                )
+                            },
+                            currentTrackId = playerState.currentTrack?.id,
+                            isPlaying = playerState.isPlaying,
+                            bottomPadding = contentBottomPadding,
+                            onBack = { popBackStack() },
+                            onPlayTracks = { list, idx ->
+                                container.playerController.playTracks(
+                                    list,
+                                    idx,
+                                    PlaybackQueueSource(
+                                        type = QueueSourceType.SEARCH,
+                                        title = albumTrack.album.ifBlank { albumTrack.title }
+                                    )
+                                )
+                            },
+                            onSaveToLibrary = { res ->
+                                val srcKey = "album:${albumTrack.source.code}:$albumKey"
+                                if (playlists.any { it.sourceUrl == srcKey }) {
+                                    showToast("专辑《${res.playlist.name}》已在我的歌单中")
+                                    return@OnlinePlaylistDetailScreen
+                                }
+                                val displayName = LibraryRepository.normalizePlaylistName(res.playlist.name)
+                                scope.launch {
+                                    when (
+                                        val created = container.libraryRepository.createPlaylist(
+                                            name = displayName,
+                                            description = res.playlist.description,
+                                            coverUrl = res.playlist.coverUrl,
+                                            sourceUrl = srcKey,
+                                            tracks = res.tracks
+                                        )
+                                    ) {
+                                        is CreatePlaylistResult.Created -> {
+                                            val note = if (created.truncatedTrackCount > 0) {
+                                                "（已保留前 ${created.addedTrackCount} 首）"
+                                            } else {
+                                                ""
+                                            }
+                                            showToast("已收藏专辑：《$displayName》$note")
+                                        }
+                                        is CreatePlaylistResult.LimitReached ->
+                                            showToast("歌单总数已达上限（${created.maxAllowed} 个），请先删除不需要的歌单")
+                                    }
+                                }
+                            },
+                            onTrackMore = { actionSheetTrack = it }
+                        )
+                    }
+
                     SubRoute.Settings -> SettingsScreen(
                         settings = settings,
                         sources = sources,
@@ -1086,6 +1161,7 @@ private fun LxPureRoot(container: AppContainer) {
                         onNext = { container.playerController.next() },
                         onPrevious = { container.playerController.previous() },
                         onSeek = { container.playerController.seekTo(it) },
+                        onSeekLyric = { container.playerController.seekTo(it, playImmediately = true) },
                         onCycleRepeat = { container.playerController.cycleRepeatMode() },
                         onToggleFavorite = { track ->
                             scope.launch {
@@ -1120,6 +1196,11 @@ private fun LxPureRoot(container: AppContainer) {
                         onArtistClick = { artistName ->
                             if (isPlayerExpanded) {
                                 navigateToArtistSearch(artistName)
+                            }
+                        },
+                        onAlbumClick = { track ->
+                            if (isPlayerExpanded) {
+                                navigateToAlbumDetail(track)
                             }
                         }
                     )

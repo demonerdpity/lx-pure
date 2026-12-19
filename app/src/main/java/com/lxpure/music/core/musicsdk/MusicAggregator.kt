@@ -221,6 +221,116 @@ class MusicAggregator(httpClient: OkHttpClient) {
     }
 
     /**
+     * Resolves the full track list of the album that [track] belongs to.
+     * Prefers platform album APIs, then falls back to broad search matching so the page is never empty.
+     */
+    suspend fun getAlbumDetail(
+        track: Track,
+        localCandidates: List<Track> = emptyList()
+    ): Result<PlaylistDetailResult> {
+        val albumId = track.albumId.orEmpty().trim()
+        val albumMid = track.albumMid.orEmpty().trim()
+        val targetAlbum = normalizeText(track.album)
+        val primaryArtist = ArtistParser.extractArtists(track).firstOrNull().orEmpty()
+
+        if (track.isLocal) {
+            val matched = localCandidates.filter { cand ->
+                cand.isLocal && (
+                    (albumId.isNotEmpty() && cand.albumId.orEmpty().trim() == albumId) ||
+                        (targetAlbum.isNotEmpty() && normalizeText(cand.album) == targetAlbum)
+                    )
+            }
+            val tracks = (listOf(track) + matched).distinctBy { it.id }
+            val albumName = track.album.trim().ifBlank { "本地专辑" }
+            val meta = OnlinePlaylist(
+                id = albumId.ifBlank { "local_${normalizeText(albumName).ifBlank { normalizeText(track.title) }}" },
+                name = albumName,
+                coverUrl = track.coverUrl.orEmpty(),
+                author = primaryArtist.ifBlank { track.artist },
+                playCount = "${tracks.size} 首",
+                description = "",
+                trackCount = tracks.size,
+                source = track.source
+            )
+            return Result.success(PlaylistDetailResult(meta, tracks))
+        }
+
+        val direct: PlaylistDetailResult? = when {
+            track.source == MusicSource.WY && albumId.isNotEmpty() ->
+                suspendRunCatching { netEase.getAlbumDetail(albumId) }.getOrNull()
+            track.source == MusicSource.TX && albumMid.isNotEmpty() ->
+                suspendRunCatching { qq.getAlbumDetail(albumMid) }.getOrNull()
+            else -> null
+        }
+        if (direct != null && direct.tracks.isNotEmpty()) {
+            val tracks = if (direct.tracks.any { it.id == track.id }) {
+                direct.tracks.distinctBy { it.id }
+            } else {
+                (direct.tracks + track).distinctBy { it.id }
+            }
+            val cover = direct.playlist.coverUrl.ifBlank {
+                track.coverUrl?.takeIf { it.isNotBlank() }.orEmpty()
+            }
+            return Result.success(
+                PlaylistDetailResult(
+                    playlist = direct.playlist.copy(
+                        coverUrl = cover,
+                        trackCount = tracks.size
+                    ),
+                    tracks = tracks
+                )
+            )
+        }
+
+        val query = "${track.album} $primaryArtist".trim()
+        val searched = if (query.isNotEmpty()) {
+            suspendRunCatching { searchAggregated(query, limitPerPlatform = 15) }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        fun matchesAlbum(candidate: Track): Boolean =
+            (albumId.isNotEmpty() && candidate.albumId.orEmpty().trim() == albumId) ||
+                (albumMid.isNotEmpty() && candidate.albumMid.orEmpty().trim() == albumMid) ||
+                (targetAlbum.isNotEmpty() && normalizeText(candidate.album) == targetAlbum)
+
+        val exactMatches = searched.filter(::matchesAlbum)
+        val tracks = if (exactMatches.size >= 2) {
+            (listOf(track) + exactMatches).distinctBy { it.id }
+        } else {
+            val trackArtistTokens = artistTokens(track.artist)
+            val relaxed = searched.filter { cand ->
+                matchesAlbum(cand) ||
+                    (targetAlbum.isNotEmpty() && (
+                        normalizeText(cand.album).let { it.isNotEmpty() && (it.contains(targetAlbum) || targetAlbum.contains(it)) } ||
+                            normalizeText(cand.title).contains(targetAlbum)
+                        )) ||
+                    (trackArtistTokens.isNotEmpty() && artistTokens(cand.artist).any { ct ->
+                        trackArtistTokens.any { ft -> ct == ft || ct.contains(ft) || ft.contains(ct) }
+                    })
+            }
+            (listOf(track) + relaxed).distinctBy { it.id }
+        }
+
+        val resolvedAlbumName = track.album.trim().ifBlank {
+            tracks.firstNotNullOfOrNull { it.album.takeIf { a -> a.isNotBlank() } }.orEmpty()
+        }.ifBlank { "专辑" }
+        val cover = track.coverUrl?.takeIf { it.isNotBlank() }
+            ?: tracks.firstNotNullOfOrNull { it.coverUrl?.takeIf { u -> u.isNotBlank() } }
+        val meta = OnlinePlaylist(
+            id = albumId.ifBlank { albumMid }.ifBlank { normalizeText(resolvedAlbumName).ifBlank { track.id } },
+            name = resolvedAlbumName,
+            coverUrl = cover.orEmpty(),
+            author = primaryArtist.ifBlank { track.artist },
+            playCount = "${tracks.size} 首",
+            description = "",
+            trackCount = tracks.size,
+            source = track.source
+        )
+        return Result.success(PlaylistDetailResult(meta, tracks))
+    }
+
+    /**
      * Auto-detects platform from any pasted share copy or playlist URL (NetEase / QQ / Kuwo).
      */
     suspend fun importExternalPlaylist(rawInput: String, preferredSource: MusicSource? = null): Result<PlaylistDetailResult> {

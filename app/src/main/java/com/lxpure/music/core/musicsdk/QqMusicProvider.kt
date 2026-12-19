@@ -298,6 +298,73 @@ class QqMusicProvider(private val httpClient: OkHttpClient) {
         }
     }
 
+    suspend fun getAlbumDetail(albumMid: String): PlaylistDetailResult? = withContext(Dispatchers.IO) {
+        suspendRunCatching {
+            val cleanMid = albumMid.trim()
+            if (cleanMid.isEmpty()) return@suspendRunCatching null
+            val req = Request.Builder()
+                .url("https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg?albummid=$cleanMid&format=json")
+                .header("Referer", "https://y.qq.com/")
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                .build()
+            val body = httpClient.newCall(req).awaitResponse().use { if (it.isSuccessful) it.body?.string() else null }
+                ?: return@suspendRunCatching null
+            val root = json.parseToJsonElement(body).asJsonObjectOrNull() ?: return@suspendRunCatching null
+            val data = root["data"].asJsonObjectOrNull() ?: return@suspendRunCatching null
+            val rawList = data["list"].asJsonArrayOrNull() ?: return@suspendRunCatching null
+            val albumName = FormatUtils.decodeHtml(data["name"].asStringOrNull())
+            val albumArtist = FormatUtils.decodeHtml(data["singername"].asStringOrNull())
+            val albumDesc = FormatUtils.decodeHtml(data["desc"].asStringOrNull())
+            val coverUrl = "https://y.gtimg.cn/music/photo_new/T002R300x300M000$cleanMid.jpg"
+
+            val tracks = rawList.mapNotNull { el ->
+                runCatching {
+                    val item = el.asJsonObjectOrNull() ?: return@mapNotNull null
+                    val mid = item["songmid"].asNonBlankStringOrNull() ?: return@mapNotNull null
+                    val title = FormatUtils.decodeHtml(
+                        item["songname"].asNonBlankStringOrNull() ?: item["title"].asNonBlankStringOrNull()
+                    ).ifBlank { return@mapNotNull null }
+                    val artistList = item["singer"].asJsonArrayOrNull()?.mapNotNull { singer ->
+                        singer.asJsonObjectOrNull()?.get("name").asNonBlankStringOrNull()
+                            ?.let { rawName -> FormatUtils.decodeHtml(rawName).trim() }
+                            ?.takeIf { it.isNotEmpty() }
+                    }.orEmpty().ifEmpty {
+                        albumArtist.takeIf { it.isNotBlank() }?.let { listOf(it) }.orEmpty()
+                    }
+                    val artist = artistList.joinToString(" / ").ifBlank { "未知歌手" }
+                    val durationMs = (item["interval"].asLongOrNull() ?: 0L) * 1000L
+                    Track(
+                        id = "tx_$mid",
+                        title = title,
+                        artist = artist,
+                        album = albumName,
+                        source = MusicSource.TX,
+                        songmid = mid,
+                        durationMs = durationMs,
+                        coverUrl = coverUrl,
+                        albumId = cleanMid,
+                        albumMid = cleanMid,
+                        songId = item["songid"].asStringOrNull(),
+                        artistNames = artistList
+                    )
+                }.getOrNull()
+            }
+            if (tracks.isEmpty()) return@suspendRunCatching null
+
+            val meta = OnlinePlaylist(
+                id = cleanMid,
+                name = albumName.ifBlank { "专辑" },
+                coverUrl = coverUrl,
+                author = albumArtist.ifBlank { tracks.firstOrNull()?.artist.orEmpty() },
+                playCount = "",
+                description = albumDesc,
+                trackCount = tracks.size,
+                source = MusicSource.TX
+            )
+            PlaylistDetailResult(meta, tracks)
+        }.getOrNull()
+    }
+
     suspend fun getLyric(songmid: String): ParsedLyrics = withContext(Dispatchers.IO) {
         suspendRunCatching {
             val req = Request.Builder()
