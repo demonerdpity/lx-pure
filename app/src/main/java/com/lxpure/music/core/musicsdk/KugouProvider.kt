@@ -96,15 +96,26 @@ class KugouProvider(private val httpClient: OkHttpClient) {
             val id = candidate["id"].asNonBlankStringOrNull() ?: return@suspendRunCatching ParsedLyrics()
             val accessKey = candidate["accesskey"].asNonBlankStringOrNull() ?: return@suspendRunCatching ParsedLyrics()
 
-            val dlUrl = "https://lyrics.kugou.com/download?ver=1&client=pc&id=$id&accesskey=$accessKey&fmt=lrc&charset=utf8"
-            val dlBody = httpClient.newCall(Request.Builder().url(dlUrl).build()).awaitResponse().use {
-                if (it.isSuccessful) it.body?.string() else null
-            } ?: return@suspendRunCatching ParsedLyrics()
-            val b64 = json.parseToJsonElement(dlBody).asJsonObjectOrNull()?.get("content").asNonBlankStringOrNull()
-                ?: return@suspendRunCatching ParsedLyrics()
-            val decodedBytes = LxCrypto.decodeBase64Flexible(b64) ?: return@suspendRunCatching ParsedLyrics()
+            val krcParsed = runCatching {
+                val krcB64 = fetchLyricContent(id, accessKey, "krc") ?: return@runCatching null
+                val krcBytes = LxCrypto.decodeBase64Flexible(krcB64) ?: return@runCatching null
+                val decrypted = LrcParser.decryptKrc(krcBytes) ?: return@runCatching null
+                LrcParser.parseKrc(decrypted).takeUnless { it.isEmpty }
+            }.getOrNull()
+            if (krcParsed != null) return@suspendRunCatching krcParsed
+
+            val lrcB64 = fetchLyricContent(id, accessKey, "lrc") ?: return@suspendRunCatching ParsedLyrics()
+            val decodedBytes = LxCrypto.decodeBase64Flexible(lrcB64) ?: return@suspendRunCatching ParsedLyrics()
             val rawLrc = String(decodedBytes, StandardCharsets.UTF_8)
             LrcParser.parse(rawLrc)
         }.getOrDefault(ParsedLyrics())
+    }
+
+    private suspend fun fetchLyricContent(id: String, accessKey: String, fmt: String): String? {
+        val dlUrl = "https://lyrics.kugou.com/download?ver=1&client=pc&id=$id&accesskey=$accessKey&fmt=$fmt&charset=utf8"
+        val dlBody = httpClient.newCall(Request.Builder().url(dlUrl).build()).awaitResponse().use {
+            if (it.isSuccessful) it.body?.string() else null
+        } ?: return null
+        return json.parseToJsonElement(dlBody).asJsonObjectOrNull()?.get("content").asNonBlankStringOrNull()
     }
 }

@@ -113,8 +113,12 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -408,6 +412,7 @@ fun FullPlayerScreen(
                     1 -> ImmersiveLyricsView(
                         state = state,
                         activeIdx = activeLyricIndex,
+                        positionMs = liveProgress.positionMs,
                         showTranslation = showTranslation,
                         onSeekTo = onSeekLyric,
                         onTapEmpty = { scope.launch { pagerState.animateScrollToPage(2) } },
@@ -1884,7 +1889,8 @@ private fun ImmersiveLyricsView(
     onSeekTo: (Long) -> Unit,
     onTapEmpty: () -> Unit,
     onScrollingChanged: (Boolean) -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    positionMs: Long = 0L
 ) {
     val lines = state.lyrics.lines
     val listState = rememberLazyListState()
@@ -1987,8 +1993,27 @@ private fun ImmersiveLyricsView(
                             transformOrigin = TransformOrigin(0f, 0.5f)
                         }
                 ) {
+                    val wordText = if (isActive && line.words.isNotEmpty()) {
+                        buildAnnotatedString {
+                            line.words.forEach { word ->
+                                val wordEndMs = word.startMs + word.durationMs
+                                val wordAlpha = when {
+                                    positionMs >= wordEndMs -> 1f
+                                    positionMs <= word.startMs -> 0.48f
+                                    else -> {
+                                        val progress = ((positionMs - word.startMs).toFloat() /
+                                            (wordEndMs - word.startMs).toFloat()).coerceIn(0f, 1f)
+                                        0.48f + 0.52f * progress
+                                    }
+                                }
+                                withStyle(SpanStyle(color = Color.White.copy(alpha = wordAlpha))) {
+                                    append(word.text)
+                                }
+                            }
+                        }
+                    } else null
                     Text(
-                        text = line.text,
+                        text = wordText ?: AnnotatedString(line.text),
                         fontSize = if (isActive) 22.sp else 18.sp,
                         lineHeight = if (isActive) 30.sp else 25.sp,
                         fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,

@@ -348,8 +348,8 @@ class NetEaseProvider(private val httpClient: OkHttpClient) {
                 put("lv", 0)
                 put("rv", 0)
                 put("kv", 0)
-                put("yv", 0)
-                put("ytv", 0)
+                put("yv", 1)
+                put("ytv", 1)
                 put("yrv", 0)
             }.toString()
             val primaryBody = suspendRunCatching {
