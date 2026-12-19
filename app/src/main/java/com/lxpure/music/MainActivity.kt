@@ -246,6 +246,7 @@ private fun LxPureRoot(container: AppContainer) {
     var autoLaunchedApkPath by remember { mutableStateOf<String?>(null) }
     var pendingSearchRequest by remember { mutableStateOf<PendingSearchRequest?>(null) }
     var searchRequestSeq by remember { mutableLongStateOf(0L) }
+    var showKaraokeConfigRequiredDialog by remember { mutableStateOf(false) }
 
     val hasReadySource = remember(sources) {
         sources.any { it.enabled && it.status == UserApiRuntimeStatus.READY }
@@ -256,6 +257,12 @@ private fun LxPureRoot(container: AppContainer) {
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
         }
+    }
+
+    fun requireKaraokeConfigured(): Boolean {
+        if (container.karaokeStore.loadConfig().isConfigured) return true
+        showKaraokeConfigRequiredDialog = true
+        return false
     }
 
     fun triggerTrackDownload(track: Track) {
@@ -644,7 +651,11 @@ private fun LxPureRoot(container: AppContainer) {
                                 status == KaraokeQueueItemStatus.READY_CLOUD ||
                                 (status == null && item.stemReady)
                         },
-                        onOpenKaraokePlaylist = { backStack.add(SubRoute.KaraokePlaylist) }
+                        onOpenKaraokePlaylist = {
+                            if (requireKaraokeConfigured()) {
+                                backStack.add(SubRoute.KaraokePlaylist)
+                            }
+                        }
                     )
 
                     BottomTab.DISCOVER -> DiscoverScreen(
@@ -1081,15 +1092,19 @@ private fun LxPureRoot(container: AppContainer) {
                         bottomPadding = contentBottomPadding,
                         onBack = { popBackStack() },
                         onRefresh = {
-                            container.karaokePrepManager.retryUnreadyInPlaylist(resolveKaraokeAudio)
-                            showToast("正在刷新卡拉OK歌单并重新排队…")
+                            if (requireKaraokeConfigured()) {
+                                container.karaokePrepManager.retryUnreadyInPlaylist(resolveKaraokeAudio)
+                                showToast("正在刷新卡拉OK歌单并重新排队…")
+                            }
                         },
                         onStartKaraoke = { item ->
-                            val track = container.karaokePrepManager.decodeTrack(item)
-                            if (playerState.isPlaying) {
-                                container.playerController.togglePlayPause()
+                            if (requireKaraokeConfigured()) {
+                                val track = container.karaokePrepManager.decodeTrack(item)
+                                if (playerState.isPlaying) {
+                                    container.playerController.togglePlayPause()
+                                }
+                                karaokeTrack = track
                             }
-                            karaokeTrack = track
                         },
                         onRemove = { item ->
                             container.karaokePrepManager.removeFromKaraokePlaylist(item.songKey)
@@ -1185,10 +1200,12 @@ private fun LxPureRoot(container: AppContainer) {
                             KaraokePrepCapsule(
                                 job = prepJob,
                                 onOpenKaraoke = {
-                                    if (prepJob.isReady && playerState.isPlaying) {
-                                        container.playerController.togglePlayPause()
+                                    if (requireKaraokeConfigured()) {
+                                        if (prepJob.isReady && playerState.isPlaying) {
+                                            container.playerController.togglePlayPause()
+                                        }
+                                        karaokeTrack = prepJob.track
                                     }
-                                    karaokeTrack = prepJob.track
                                 },
                                 onDismiss = {
                                     if (prepJob.isReady || prepJob.error != null) {
@@ -1294,10 +1311,12 @@ private fun LxPureRoot(container: AppContainer) {
                             }
                         },
                         onOpenKaraoke = {
-                            val current = playerState.currentTrack
-                            if (current != null && isPlayerExpanded) {
-                                if (playerState.isPlaying) container.playerController.togglePlayPause()
-                                karaokeTrack = current
+                            if (requireKaraokeConfigured()) {
+                                val current = playerState.currentTrack
+                                if (current != null && isPlayerExpanded) {
+                                    if (playerState.isPlaying) container.playerController.togglePlayPause()
+                                    karaokeTrack = current
+                                }
                             }
                         }
                     )
@@ -1424,23 +1443,25 @@ private fun LxPureRoot(container: AppContainer) {
                 onAddToPlaylist = { addToPlaylistTrack = track },
                 onDownload = { triggerTrackDownload(track) },
                 onPrepareKaraoke = {
-                    container.karaokePrepManager.startOrReuse(track) {
-                        resolveTrackAudioFileForKaraoke(
-                            context = context,
-                            container = container,
-                            track = track,
-                            preferredQuality = settings.preferredQuality,
-                            downloadedRecords = downloads.associateBy { it.trackId }
-                        )
+                    if (requireKaraokeConfigured()) {
+                        container.karaokePrepManager.startOrReuse(track) {
+                            resolveTrackAudioFileForKaraoke(
+                                context = context,
+                                container = container,
+                                track = track,
+                                preferredQuality = settings.preferredQuality,
+                                downloadedRecords = downloads.associateBy { it.trackId }
+                            )
+                        }
+                        showToast("正在后台准备《${track.title}》K 歌伴奏…")
                     }
-                    showToast("正在后台准备《${track.title}》K 歌伴奏…")
                 },
                 isInKaraokePlaylist = inKaraokePlaylist,
                 onToggleKaraokePlaylist = {
                     if (inKaraokePlaylist) {
                         container.karaokePrepManager.removeFromKaraokePlaylist(actionSongKey)
                         showToast("已移出卡拉OK歌单")
-                    } else {
+                    } else if (requireKaraokeConfigured()) {
                         container.karaokePrepManager.addToKaraokePlaylist(track, resolveKaraokeAudio)
                         showToast("已加入卡拉OK歌单，正在后台排队解析《${track.title}》")
                     }
@@ -1499,6 +1520,31 @@ private fun LxPureRoot(container: AppContainer) {
                                 showToast("歌单总数已达上限（${res.maxAllowed} 个），请先删除不需要的歌单")
                         }
                     }
+                }
+            )
+        }
+
+        if (showKaraokeConfigRequiredDialog) {
+            AlertDialog(
+                onDismissRequest = { showKaraokeConfigRequiredDialog = false },
+                title = { Text("尚未配置 K 歌服务") },
+                text = {
+                    Text("请先在「设置 → K 歌服务」填写服务地址与访问令牌，配置完成后即可使用 AI 人声分离与 K 歌功能。")
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showKaraokeConfigRequiredDialog = false
+                        isPlayerExpanded = false
+                        showQueueSheet = false
+                        actionSheetTrack = null
+                        addToPlaylistTrack = null
+                        if (backStack.lastOrNull() != SubRoute.Settings) {
+                            backStack.add(SubRoute.Settings)
+                        }
+                    }) { Text("去设置") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showKaraokeConfigRequiredDialog = false }) { Text("暂不") }
                 }
             )
         }

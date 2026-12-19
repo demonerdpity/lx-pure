@@ -40,6 +40,9 @@ class KaraokeLocalStore(private val rootDir: File) {
 
     fun saveConfig(config: KaraokeServerConfig) {
         writeJson(configFile, json.encodeToString(config))
+        if (config.isConfigured) {
+            purgeNonAiStemCaches()
+        }
     }
 
     private fun loadRecordsInternal(): List<KaraokeRecord> =
@@ -164,6 +167,23 @@ class KaraokeLocalStore(private val rootDir: File) {
 
     fun deleteStemCache(stemKey: String) {
         deleteRecursively(File(File(rootDir, "stems"), sanitizeKey(stemKey)))
+    }
+
+    /** Deletes every cached stem directory that was not produced by cloud AI separation. */
+    fun purgeNonAiStemCaches(): Int {
+        val stemsRoot = File(rootDir, "stems")
+        if (!stemsRoot.isDirectory) return 0
+        var purged = 0
+        stemsRoot.listFiles()
+            ?.filter { it.isDirectory }
+            ?.forEach { dir ->
+                val source = runCatching { File(dir, "source.txt").readText(Charsets.UTF_8).trim() }.getOrNull()
+                if (source != "cloud") {
+                    deleteRecursively(dir)
+                    purged++
+                }
+            }
+        return purged
     }
 
     /** Deletes least-recently-modified cached stems until total size fits [maxTotalBytes]. */

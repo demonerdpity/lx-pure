@@ -76,6 +76,10 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
 
     @Synchronized
     fun startOrReuse(track: Track, resolveAudio: suspend () -> File?) {
+        if (!karaokeStore.loadConfig().isConfigured) {
+            _activeJob.value = null
+            return
+        }
         val songKey = karaokeSongKey(track.title, track.artist)
         val stemKey = karaokeStemKey(songKey, track.durationMs)
         val current = _activeJob.value
@@ -239,23 +243,23 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
     /** Loads the local karaoke playlist, scans cache/cloud readiness and serially preps unready songs. */
     fun loadAndSyncPlaylist(resolveAudio: suspend (Track) -> File?) {
         scope.launch {
+            runCatching { karaokeStore.purgeNonAiStemCaches() }
             val localItems = runCatching { karaokeStore.listPlaylist() }.getOrDefault(emptyList())
             if (_playlistItems.value.isEmpty()) {
                 _playlistItems.value = localItems
             }
             val config = karaokeStore.loadConfig()
             refreshPlaylistStatuses(_playlistItems.value, config)
-            if (config.isConfigured) {
-                val remoteItems = runCatching { serverClient.pullPlaylist(config, 0L).getOrThrow() }
+            if (!config.isConfigured) return@launch
+            val remoteItems = runCatching { serverClient.pullPlaylist(config, 0L).getOrThrow() }
+                .getOrNull()
+                ?.second
+            if (remoteItems != null) {
+                val merged = runCatching { karaokeStore.mergeRemotePlaylist(remoteItems) }
                     .getOrNull()
-                    ?.second
-                if (remoteItems != null) {
-                    val merged = runCatching { karaokeStore.mergeRemotePlaylist(remoteItems) }
-                        .getOrNull()
-                        ?: localItems
-                    _playlistItems.value = merged
-                    refreshPlaylistStatuses(merged, config)
-                }
+                    ?: localItems
+                _playlistItems.value = merged
+                refreshPlaylistStatuses(merged, config)
             }
             for (item in _playlistItems.value) {
                 val status = _queueStatuses.value[item.songKey]?.status
@@ -271,6 +275,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
 
     /** Adds a track to the local/server playlist and enqueues background FIFO preparation. */
     fun addToKaraokePlaylist(track: Track, resolveAudio: suspend (Track) -> File?) {
+        if (!karaokeStore.loadConfig().isConfigured) return
         val songKey = karaokeSongKey(track.title, track.artist)
         val stemKey = karaokeStemKey(songKey, track.durationMs)
         val now = System.currentTimeMillis()
@@ -334,6 +339,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
 
     /** Re-scans cache/cloud readiness and re-enqueues every unready song in the playlist. */
     fun retryUnreadyInPlaylist(resolveAudio: suspend (Track) -> File?) {
+        if (!karaokeStore.loadConfig().isConfigured) return
         scope.launch {
             val config = karaokeStore.loadConfig()
             if (config.isConfigured) {
@@ -433,10 +439,19 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         _queueStatuses.value = updated
     }
 
+    private fun isAiStemCacheDir(cacheDir: File): Boolean =
+        runCatching { File(cacheDir, "source.txt").readText(Charsets.UTF_8).trim() }.getOrNull() == "cloud"
+
     private fun hasLocalStemCache(stemKey: String): Boolean {
         if (stemKey.isBlank()) return false
         val cacheDir = karaokeStore.stemsCacheDir(stemKey)
         val accFile = File(cacheDir, "acc.f32")
+        if (!isAiStemCacheDir(cacheDir)) {
+            if (accFile.exists()) {
+                karaokeStore.deleteStemCache(stemKey)
+            }
+            return false
+        }
         val vocFile = File(cacheDir, "voc.f32")
         val pitchFile = File(cacheDir, "pitch.json")
         return accFile.isFile && accFile.length() > 0L &&
@@ -508,7 +523,6 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         val accFile = File(cacheDir, "acc.f32")
         val vocFile = File(cacheDir, "voc.f32")
         val pitchFile = File(cacheDir, "pitch.json")
-        val sourceMarker = File(cacheDir, "source.txt")
 
         var currentJob = KaraokePrepJobState(
             track = track,
@@ -561,14 +575,20 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         publishQueueJobIfIdle(currentJob)
 
         try {
-            // 1) Local cached stems short-circuit
+            // 1) Cached cloud AI stems short-circuit; non-AI cache dirs are purged instead of reused.
             val cachedPitch = if (accFile.isFile && accFile.length() > 0L &&
                 vocFile.isFile && vocFile.length() > 0L &&
                 pitchFile.isFile && pitchFile.length() > 0L
             ) {
-                runCatching {
-                    json.decodeFromString<PitchTrack>(pitchFile.readText(Charsets.UTF_8))
-                }.getOrNull()
+                if (!isAiStemCacheDir(cacheDir)) {
+                    karaokeStore.deleteStemCache(stemKey)
+                    karaokeStore.stemsCacheDir(stemKey)
+                    null
+                } else {
+                    runCatching {
+                        json.decodeFromString<PitchTrack>(pitchFile.readText(Charsets.UTF_8))
+                    }.getOrNull()
+                }
             } else {
                 null
             }
@@ -580,86 +600,57 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
 
             // 2) Cloud-ready / cloud prepare (metadata only; stems download on demand when singing)
             val config = karaokeStore.loadConfig()
-            if (config.isConfigured) {
-                val cloudResult = runCatching {
-                    publish(0.06f, "正在查询云端 AI 伴奏…")
-                    val check = serverClient.checkStem(config, stemKey).getOrThrow()
-                    if (!check.ready) {
-                        publish(0.12f, "正在获取歌曲音频…")
-                        val audioFile = entry.resolveAudio(track)
-                        if (audioFile == null || !audioFile.isFile) {
-                            throw IllegalStateException("未能获取当前歌曲的音频文件，请先缓冲或下载后重试")
+            if (!config.isConfigured) {
+                throw IllegalStateException("请先在「设置 → K 歌服务」配置服务端地址与访问令牌")
+            }
+            val cloudResult = runCatching {
+                publish(0.06f, "正在查询云端 AI 伴奏…")
+                val check = serverClient.checkStem(config, stemKey).getOrThrow()
+                if (!check.ready) {
+                    publish(0.12f, "正在获取歌曲音频…")
+                    val audioFile = entry.resolveAudio(track)
+                    if (audioFile == null || !audioFile.isFile) {
+                        throw IllegalStateException("未能获取当前歌曲的音频文件，请先缓冲或下载后重试")
+                    }
+                    currentCoroutineContext().ensureActive()
+                    publish(0.18f, "正在上传音频至云端 AI 分离人声…")
+                    val durationSec = (track.durationMs / 1000L).toInt().coerceAtLeast(1)
+                    var job = serverClient.prepareStem(
+                        config = config,
+                        stemKey = stemKey,
+                        songKey = songKey,
+                        durationSec = durationSec,
+                        audioFile = audioFile,
+                    ).getOrThrow()
+                    var pollCount = 0
+                    while (true) {
+                        val status = job.status.lowercase(Locale.ROOT)
+                        if (status in setOf("done", "completed", "ready")) break
+                        if (status == "failed" || status == "error") {
+                            throw IllegalStateException(job.error?.ifBlank { null } ?: "云端 AI 分离失败")
                         }
+                        if (pollCount++ > 200) {
+                            throw IllegalStateException("云端 AI 分离超时")
+                        }
+                        publish(0.20f + job.progress.coerceIn(0f, 1f) * 0.76f, "AI 人声分离中…")
+                        delay(1500L)
                         currentCoroutineContext().ensureActive()
-                        publish(0.18f, "正在上传音频至云端 AI 分离人声…")
-                        val durationSec = (track.durationMs / 1000L).toInt().coerceAtLeast(1)
-                        var job = serverClient.prepareStem(
-                            config = config,
-                            stemKey = stemKey,
-                            songKey = songKey,
-                            durationSec = durationSec,
-                            audioFile = audioFile,
-                        ).getOrThrow()
-                        var pollCount = 0
-                        while (true) {
-                            val status = job.status.lowercase(Locale.ROOT)
-                            if (status in setOf("done", "completed", "ready")) break
-                            if (status == "failed" || status == "error") {
-                                throw IllegalStateException(job.error?.ifBlank { null } ?: "云端 AI 分离失败")
-                            }
-                            if (pollCount++ > 200) {
-                                throw IllegalStateException("云端 AI 分离超时")
-                            }
-                            publish(0.20f + job.progress.coerceIn(0f, 1f) * 0.76f, "AI 人声分离中…")
-                            delay(1500L)
-                            currentCoroutineContext().ensureActive()
-                            if (job.jobId.isNotBlank()) {
-                                job = serverClient.pollJob(config, job.jobId).getOrThrow()
-                            } else {
-                                val recheck = serverClient.checkStem(config, stemKey).getOrThrow()
-                                if (recheck.ready) break
-                            }
+                        if (job.jobId.isNotBlank()) {
+                            job = serverClient.pollJob(config, job.jobId).getOrThrow()
+                        } else {
+                            val recheck = serverClient.checkStem(config, stemKey).getOrThrow()
+                            if (recheck.ready) break
                         }
                     }
                 }
-                if (cloudResult.isSuccess) {
-                    currentCoroutineContext().ensureActive()
-                    finishQueueItemCloud(item, track, currentJob)
-                    return
-                }
-                val cloudError = cloudResult.exceptionOrNull()
-                if (cloudError is CancellationException) throw cloudError
-                // Fall through to local Mid-Side separation when cloud fails.
             }
-
-            // 3) Local Mid-Side fallback (no server configured or cloud failed)
-            publish(0.14f, "正在获取歌曲音频文件…")
-            val audioFile = entry.resolveAudio(track)
-            if (audioFile == null || !audioFile.isFile) {
-                throw IllegalStateException("未能获取当前歌曲的音频文件，请先缓冲或下载后重试")
+            val cloudError = cloudResult.exceptionOrNull()
+            if (cloudError != null) {
+                if (cloudError is CancellationException) throw cloudError
+                throw cloudError
             }
             currentCoroutineContext().ensureActive()
-            val result = prepareLocal(
-                audioFile = audioFile,
-                cacheDir = cacheDir,
-                accFile = accFile,
-                vocFile = vocFile,
-                pitchFile = pitchFile,
-                sourceMarker = sourceMarker,
-                isLocalFallback = config.isConfigured,
-                update = { progress, step ->
-                    publish(0.16f + progress.coerceIn(0f, 1f) * 0.84f, step)
-                },
-            )
-            finishQueueItemLocal(
-                item = item,
-                track = track,
-                baseJob = currentJob,
-                accFile = result.accFile,
-                vocFile = result.vocFile,
-                pitchTrack = result.pitchTrack,
-                isLocalFallback = result.isLocalFallback,
-            )
+            finishQueueItemCloud(item, track, currentJob)
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (t: Throwable) {
@@ -745,13 +736,17 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
             vocFile.isFile && vocFile.length() > 0L &&
             pitchFile.isFile && pitchFile.length() > 0L
         ) {
-            val cachedPitch = runCatching {
-                json.decodeFromString<PitchTrack>(pitchFile.readText(Charsets.UTF_8))
-            }.getOrNull()
-            if (cachedPitch != null) {
-                cacheDir.setLastModified(System.currentTimeMillis())
-                val isCloud = runCatching { sourceMarker.readText().trim() }.getOrNull() == "cloud"
-                return PreparedStemsResult(accFile, vocFile, cachedPitch, isCloud, isLocalFallback = false)
+            if (!isAiStemCacheDir(cacheDir)) {
+                karaokeStore.deleteStemCache(stemKey)
+                karaokeStore.stemsCacheDir(stemKey)
+            } else {
+                val cachedPitch = runCatching {
+                    json.decodeFromString<PitchTrack>(pitchFile.readText(Charsets.UTF_8))
+                }.getOrNull()
+                if (cachedPitch != null) {
+                    cacheDir.setLastModified(System.currentTimeMillis())
+                    return PreparedStemsResult(accFile, vocFile, cachedPitch, isCloud = true, isLocalFallback = false)
+                }
             }
         }
 
@@ -769,146 +764,88 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         }
 
         val config = karaokeStore.loadConfig()
-        if (config.isConfigured) {
-            val cloudResult = runCatching {
-                update(0.14f, "正在查询云端 AI 伴奏…")
-                val check = serverClient.checkStem(config, stemKey).getOrThrow()
-                if (!check.ready) {
-                    val audioFile = requireAudioFile()
-                    update(0.24f, "正在上传音频至云端 AI 分离人声…")
-                    val durationSec = (track.durationMs / 1000L).toInt().coerceAtLeast(1)
-                    var job = serverClient.prepareStem(
-                        config = config,
-                        stemKey = stemKey,
-                        songKey = songKey,
-                        durationSec = durationSec,
-                        audioFile = audioFile,
-                    ).getOrThrow()
+        if (!config.isConfigured) {
+            throw IllegalStateException("请先在「设置 → K 歌服务」配置服务端地址与访问令牌")
+        }
+        val cloudResult = runCatching {
+            update(0.14f, "正在查询云端 AI 伴奏…")
+            val check = serverClient.checkStem(config, stemKey).getOrThrow()
+            if (!check.ready) {
+                val audioFile = requireAudioFile()
+                update(0.24f, "正在上传音频至云端 AI 分离人声…")
+                val durationSec = (track.durationMs / 1000L).toInt().coerceAtLeast(1)
+                var job = serverClient.prepareStem(
+                    config = config,
+                    stemKey = stemKey,
+                    songKey = songKey,
+                    durationSec = durationSec,
+                    audioFile = audioFile,
+                ).getOrThrow()
 
-                    var pollCount = 0
-                    while (true) {
-                        val status = job.status.lowercase(Locale.ROOT)
-                        if (status in setOf("done", "completed", "ready")) break
-                        if (status == "failed" || status == "error") {
-                            throw IllegalStateException(job.error?.ifBlank { null } ?: "云端 AI 分离失败")
-                        }
-                        if (pollCount++ > 200) {
-                            throw IllegalStateException("云端 AI 分离超时")
-                        }
-                        update(0.24f + job.progress.coerceIn(0f, 1f) * 0.38f, "AI 人声分离中…")
-                        delay(1500L)
-                        if (job.jobId.isNotBlank()) {
-                            job = serverClient.pollJob(config, job.jobId).getOrThrow()
-                        } else {
-                            val recheck = serverClient.checkStem(config, stemKey).getOrThrow()
-                            if (recheck.ready) break
-                        }
+                var pollCount = 0
+                while (true) {
+                    val status = job.status.lowercase(Locale.ROOT)
+                    if (status in setOf("done", "completed", "ready")) break
+                    if (status == "failed" || status == "error") {
+                        throw IllegalStateException(job.error?.ifBlank { null } ?: "云端 AI 分离失败")
                     }
-                    currentCoroutineContext().ensureActive()
+                    if (pollCount++ > 200) {
+                        throw IllegalStateException("云端 AI 分离超时")
+                    }
+                    update(0.24f + job.progress.coerceIn(0f, 1f) * 0.38f, "AI 人声分离中…")
+                    delay(1500L)
+                    if (job.jobId.isNotBlank()) {
+                        job = serverClient.pollJob(config, job.jobId).getOrThrow()
+                    } else {
+                        val recheck = serverClient.checkStem(config, stemKey).getOrThrow()
+                        if (recheck.ready) break
+                    }
                 }
-
-                val accM4a = File(cacheDir, "accompaniment.m4a")
-                val vocM4a = File(cacheDir, "vocals.m4a")
-                val pitchTmp = File(cacheDir, "pitch.json.tmp")
-                val accTmp = File(cacheDir, "acc.f32.tmp")
-                val vocTmp = File(cacheDir, "voc.f32.tmp")
-                try {
-                    update(0.68f, "正在下载云端 AI 伴奏与音高数据…")
-                    serverClient.downloadStemAsset(config, stemKey, "accompaniment.m4a", accM4a).getOrThrow()
-                    serverClient.downloadStemAsset(config, stemKey, "vocals.m4a", vocM4a).getOrThrow()
-                    serverClient.downloadStemAsset(config, stemKey, "pitch.json", pitchTmp).getOrThrow()
-
-                    update(0.82f, "正在解码伴奏与人声音轨…")
-                    decodeAudioToStereoF32Pcm(accM4a, accTmp)
-                    decodeAudioToStereoF32Pcm(vocM4a, vocTmp)
-                    val parsedPitch = json.decodeFromString<PitchTrack>(
-                        pitchTmp.readText(Charsets.UTF_8)
-                    )
-                    currentCoroutineContext().ensureActive()
-
-                    replaceFileAtomically(accTmp, accFile)
-                    replaceFileAtomically(vocTmp, vocFile)
-                    replaceFileAtomically(pitchTmp, pitchFile)
-                    sourceMarker.writeText("cloud", Charsets.UTF_8)
-                    cacheDir.setLastModified(System.currentTimeMillis())
-                    karaokeStore.pruneStemsCache(MAX_STEM_CACHE_BYTES, setOf(cacheDir.name))
-                    PreparedStemsResult(accFile, vocFile, parsedPitch, isCloud = true, isLocalFallback = false)
-                } finally {
-                    runCatching { accM4a.delete() }
-                    runCatching { vocM4a.delete() }
-                    runCatching { pitchTmp.delete() }
-                    runCatching { accTmp.delete() }
-                    runCatching { vocTmp.delete() }
-                }
+                currentCoroutineContext().ensureActive()
             }
 
-            val cloudAssets = cloudResult.getOrNull()
-            if (cloudAssets != null) {
-                return cloudAssets
+            val accM4a = File(cacheDir, "accompaniment.m4a")
+            val vocM4a = File(cacheDir, "vocals.m4a")
+            val pitchTmp = File(cacheDir, "pitch.json.tmp")
+            val accTmp = File(cacheDir, "acc.f32.tmp")
+            val vocTmp = File(cacheDir, "voc.f32.tmp")
+            try {
+                update(0.68f, "正在下载云端 AI 伴奏与音高数据…")
+                serverClient.downloadStemAsset(config, stemKey, "accompaniment.m4a", accM4a).getOrThrow()
+                serverClient.downloadStemAsset(config, stemKey, "vocals.m4a", vocM4a).getOrThrow()
+                serverClient.downloadStemAsset(config, stemKey, "pitch.json", pitchTmp).getOrThrow()
+
+                update(0.82f, "正在解码伴奏与人声音轨…")
+                decodeAudioToStereoF32Pcm(accM4a, accTmp)
+                decodeAudioToStereoF32Pcm(vocM4a, vocTmp)
+                val parsedPitch = json.decodeFromString<PitchTrack>(
+                    pitchTmp.readText(Charsets.UTF_8)
+                )
+                currentCoroutineContext().ensureActive()
+
+                replaceFileAtomically(accTmp, accFile)
+                replaceFileAtomically(vocTmp, vocFile)
+                replaceFileAtomically(pitchTmp, pitchFile)
+                sourceMarker.writeText("cloud", Charsets.UTF_8)
+                cacheDir.setLastModified(System.currentTimeMillis())
+                karaokeStore.pruneStemsCache(MAX_STEM_CACHE_BYTES, setOf(cacheDir.name))
+                PreparedStemsResult(accFile, vocFile, parsedPitch, isCloud = true, isLocalFallback = false)
+            } finally {
+                runCatching { accM4a.delete() }
+                runCatching { vocM4a.delete() }
+                runCatching { pitchTmp.delete() }
+                runCatching { accTmp.delete() }
+                runCatching { vocTmp.delete() }
             }
-            val cloudError = cloudResult.exceptionOrNull()
-            if (cloudError is CancellationException) throw cloudError
         }
 
-        // Local offline / seamless fallback separation
-        val audioFile = requireAudioFile()
-        val usedCloudFallback = config.isConfigured
-        if (usedCloudFallback) {
-            publish { state -> state.copy(isLocalFallback = true) }
+        val cloudAssets = cloudResult.getOrNull()
+        if (cloudAssets != null) {
+            return cloudAssets
         }
-        return prepareLocal(
-            audioFile = audioFile,
-            cacheDir = cacheDir,
-            accFile = accFile,
-            vocFile = vocFile,
-            pitchFile = pitchFile,
-            sourceMarker = sourceMarker,
-            isLocalFallback = usedCloudFallback,
-            update = update,
-        )
-    }
-
-    private suspend fun prepareLocal(
-        audioFile: File,
-        cacheDir: File,
-        accFile: File,
-        vocFile: File,
-        pitchFile: File,
-        sourceMarker: File,
-        isLocalFallback: Boolean,
-        update: (Float, String) -> Unit,
-    ): PreparedStemsResult {
-        val origPcm = File(cacheDir, "orig.f32")
-        val accTmp = File(cacheDir, "acc.f32.tmp")
-        val vocTmp = File(cacheDir, "voc.f32.tmp")
-        val pitchTmp = File(cacheDir, "pitch.json.tmp")
-        try {
-            update(0.32f, "正在解码歌曲音频…")
-            decodeAudioToStereoF32Pcm(audioFile, origPcm)
-            currentCoroutineContext().ensureActive()
-
-            update(0.58f, "正在本地分离伴奏与人声…")
-            separateMidSidePcmFiles(origPcm, accTmp, vocTmp)
-            currentCoroutineContext().ensureActive()
-
-            update(0.82f, "正在提取参考音高曲线…")
-            val extractedPitch = extractLocalPitchTrack(vocTmp, channels = 2)
-            pitchTmp.writeText(json.encodeToString(extractedPitch), Charsets.UTF_8)
-            currentCoroutineContext().ensureActive()
-
-            replaceFileAtomically(accTmp, accFile)
-            replaceFileAtomically(vocTmp, vocFile)
-            replaceFileAtomically(pitchTmp, pitchFile)
-            sourceMarker.writeText("local", Charsets.UTF_8)
-            cacheDir.setLastModified(System.currentTimeMillis())
-            karaokeStore.pruneStemsCache(MAX_STEM_CACHE_BYTES, setOf(cacheDir.name))
-            return PreparedStemsResult(accFile, vocFile, extractedPitch, isCloud = false, isLocalFallback = isLocalFallback)
-        } finally {
-            runCatching { origPcm.delete() }
-            runCatching { accTmp.delete() }
-            runCatching { vocTmp.delete() }
-            runCatching { pitchTmp.delete() }
-        }
+        val cloudError = cloudResult.exceptionOrNull()
+        if (cloudError is CancellationException) throw cloudError
+        throw cloudError ?: IllegalStateException("云端 AI 分离失败")
     }
 
     private companion object {
