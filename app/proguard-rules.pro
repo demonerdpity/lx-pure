@@ -13,3 +13,7 @@
 -keep,includedescriptorclasses class com.lxpure.music.core.update.**$$serializer { *; }
 -keepclassmembers class com.lxpure.music.core.update.** { *** Companion; }
 -keepclasseswithmembers class com.lxpure.music.core.update.** { kotlinx.serialization.KSerializer serializer(...); }
+-keep,includedescriptorclasses class com.lxpure.music.core.karaoke.**$$serializer { *; }
+-keepclassmembers class com.lxpure.music.core.karaoke.** { *** Companion; }
+-keepclasseswithmembers class com.lxpure.music.core.karaoke.** { kotlinx.serialization.KSerializer serializer(...); }
+-keep class com.lxpure.music.core.karaoke.FlexibleBooleanSerializer { *; }
