@@ -1650,7 +1650,7 @@ private fun SingingStageContent(
             )
 
             // Single-line grade bubble
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = lineGradeBadge != null,
                 enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.72f, animationSpec = tween(180)),
                 exit = fadeOut(tween(320)) + scaleOut(targetScale = 1.12f, animationSpec = tween(320)),
@@ -1678,7 +1678,7 @@ private fun SingingStageContent(
             }
 
             // 3 · 2 · 1 countdown overlay
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = countdownValue != null,
                 enter = fadeIn(tween(120)) + scaleIn(initialScale = 0.7f, animationSpec = tween(160)),
                 exit = fadeOut(tween(160)),
@@ -1724,7 +1724,7 @@ private fun SingingStageContent(
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = canSkipIntro,
                 enter = fadeIn() + scaleIn(initialScale = 0.9f),
                 exit = fadeOut() + scaleOut(targetScale = 0.9f),
