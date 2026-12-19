@@ -815,11 +815,15 @@ class AndroidKaraokeSession(
                     }
                     val gainAcc = accGain
                     val gainOrig = origVocalGain
+                    val gainSum = gainAcc + gainOrig
+                    val headroom = if (gainSum > 1.05f) 1.05f / gainSum else 1f
+                    val effAcc = gainAcc * headroom
+                    val effOrig = gainOrig * headroom
                     for (i in 0 until frames) {
-                        val left = accBuffer.getFloat(i * STEREO_F32_BYTES) * gainAcc +
-                            vocBuffer.getFloat(i * STEREO_F32_BYTES) * gainOrig
-                        val right = accBuffer.getFloat(i * STEREO_F32_BYTES + 4) * gainAcc +
-                            vocBuffer.getFloat(i * STEREO_F32_BYTES + 4) * gainOrig
+                        val left = accBuffer.getFloat(i * STEREO_F32_BYTES) * effAcc +
+                            vocBuffer.getFloat(i * STEREO_F32_BYTES) * effOrig
+                        val right = accBuffer.getFloat(i * STEREO_F32_BYTES + 4) * effAcc +
+                            vocBuffer.getFloat(i * STEREO_F32_BYTES + 4) * effOrig
                         pendingShorts[i * 2] = pcm16Sample(left)
                         pendingShorts[i * 2 + 1] = pcm16Sample(right)
                     }
@@ -1180,6 +1184,10 @@ class AndroidKaraokeReviewPlayer(
                         continue
                     }
                     val currentMix = mix
+                    val gainSum = currentMix.accGain + currentMix.vocalGain
+                    val headroom = if (gainSum > 1.15f) 1.15f / gainSum else 1f
+                    val effAccGain = currentMix.accGain * headroom
+                    val effVocalGain = currentMix.vocalGain * headroom
                     val frames = min(PLAYBACK_CHUNK_FRAMES.toLong(), totalFrames - target).toInt()
                     val wantedBytes = frames * STEREO_F32_BYTES
                     Arrays.fill(accBytes, 0, wantedBytes, 0)
@@ -1200,10 +1208,10 @@ class AndroidKaraokeReviewPlayer(
                     }
                     reverb.processStreamChunk(vocalIn, wetLeft, wetRight, frames, currentMix.reverb)
                     for (i in 0 until frames) {
-                        val accLeft = accBuffer.getFloat(i * STEREO_F32_BYTES) * currentMix.accGain
-                        val accRight = accBuffer.getFloat(i * STEREO_F32_BYTES + 4) * currentMix.accGain
-                        pendingShorts[i * 2] = pcm16Sample(accLeft + wetLeft[i] * currentMix.vocalGain)
-                        pendingShorts[i * 2 + 1] = pcm16Sample(accRight + wetRight[i] * currentMix.vocalGain)
+                        val accLeft = accBuffer.getFloat(i * STEREO_F32_BYTES) * effAccGain
+                        val accRight = accBuffer.getFloat(i * STEREO_F32_BYTES + 4) * effAccGain
+                        pendingShorts[i * 2] = pcm16Sample(accLeft + wetLeft[i] * effVocalGain)
+                        pendingShorts[i * 2 + 1] = pcm16Sample(accRight + wetRight[i] * effVocalGain)
                     }
                     pendingFrames = frames
                     pendingOffsetShorts = 0

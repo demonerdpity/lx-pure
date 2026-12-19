@@ -24,11 +24,22 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lxpure.music.core.karaoke.PitchBar
 import com.lxpure.music.core.karaoke.PitchVerdict
+import com.lxpure.music.core.karaoke.midiNoteName
+import com.lxpure.music.core.karaoke.midiSemitoneOrNull
+import kotlin.math.abs
 
 private const val WINDOW_MS = 6000L
 private const val PLAYHEAD_FRACTION = 0.28f
@@ -59,6 +70,7 @@ private class PitchCanvasHolder {
     var smoothedHalfSpan: Float = (DEFAULT_MAX_MIDI - DEFAULT_MIN_MIDI) * 0.5f
     var initializedRange: Boolean = false
     var lastComboVerdict: PitchVerdict = PitchVerdict.PERFECT
+    var noteLabels: List<PitchNoteLabel> = emptyList()
 
     private fun medianMidi(values: List<Float>): Float {
         val sorted = values.sorted()
@@ -148,6 +160,140 @@ private class PitchCanvasHolder {
     }
 }
 
+internal data class PitchNoteCandidate(
+    val midi: Int,
+    val text: String,
+    val y: Float,
+)
+
+internal data class PitchNoteLabel(
+    val midi: Int,
+    val text: String,
+    val y: Float,
+)
+
+/**
+ * 从可见参考音高候选中去重并按纵向碰撞间距抽稀；当前目标音优先保留。
+ * 空列表/越界 y/无效 MIDI 或空文本不产生标签。
+ */
+internal fun selectPitchNoteLabels(
+    candidates: List<PitchNoteCandidate>,
+    plotTop: Float,
+    plotBottom: Float,
+    minSpacing: Float,
+    priorityMidi: Int?,
+): List<PitchNoteLabel> {
+    if (candidates.isEmpty() || !plotTop.isFinite() || !plotBottom.isFinite() || plotBottom < plotTop) {
+        return emptyList()
+    }
+    val spacing = if (minSpacing.isFinite() && minSpacing > 0f) minSpacing else 0f
+    val unique = LinkedHashMap<Int, PitchNoteCandidate>()
+    for (candidate in candidates) {
+        if (candidate.midi !in 0..127 || candidate.text.isBlank()) continue
+        if (!candidate.y.isFinite() || candidate.y < plotTop || candidate.y > plotBottom) continue
+        unique.putIfAbsent(candidate.midi, candidate)
+    }
+    if (unique.isEmpty()) return emptyList()
+
+    val selected = ArrayList<PitchNoteLabel>(unique.size)
+    fun tryAdd(candidate: PitchNoteCandidate) {
+        if (selected.any { it.midi == candidate.midi }) return
+        if (spacing > 0f && selected.any { abs(it.y - candidate.y) < spacing }) return
+        selected += PitchNoteLabel(candidate.midi, candidate.text, candidate.y)
+    }
+
+    priorityMidi?.let { unique[it] }?.let(::tryAdd)
+    val ordered = unique.values.sortedWith(compareBy<PitchNoteCandidate> { it.y }.thenBy { it.midi })
+    for (candidate in ordered) tryAdd(candidate)
+    return selected.sortedBy { it.y }
+}
+
+/** 依据实际测量宽度计算最左侧音名栏宽度；无标签或宽度无效时返回 0。 */
+internal fun pitchNoteGutterWidth(
+    noteNames: Iterable<String>,
+    leftPadPx: Float,
+    rightGapPx: Float,
+    measureWidthPx: (String) -> Float,
+): Float {
+    var maxWidth = 0f
+    for (name in noteNames) {
+        if (name.isBlank()) continue
+        val width = measureWidthPx(name)
+        if (width.isFinite() && width > maxWidth) maxWidth = width
+    }
+    if (maxWidth <= 0f) return 0f
+    val leftPad = if (leftPadPx.isFinite()) leftPadPx.coerceAtLeast(0f) else 0f
+    val rightGap = if (rightGapPx.isFinite()) rightGapPx.coerceAtLeast(0f) else 0f
+    return leftPad + maxWidth + rightGap
+}
+
+internal data class PitchCanvasPlot(
+    val width: Float,
+    val height: Float,
+    val plotLeft: Float,
+    val padY: Float,
+    val usableHeight: Float,
+    val minMidi: Float,
+    val maxMidi: Float,
+    val positionMs: Long,
+    val windowStartMs: Long,
+    val windowEndMs: Long,
+) {
+    val plotWidth: Float get() = (width - plotLeft).coerceAtLeast(1f)
+    val plotTop: Float get() = padY
+    val plotBottom: Float get() = padY + usableHeight
+    val playheadX: Float get() = plotLeft + plotWidth * PLAYHEAD_FRACTION
+
+    fun midiToY(midi: Float): Float {
+        val midiRange = (maxMidi - minMidi).coerceAtLeast(MIN_SEMITONE_RANGE)
+        val norm = ((midi - minMidi) / midiRange).coerceIn(0f, 1f)
+        return padY + (1f - norm) * usableHeight
+    }
+
+    fun timeToX(ms: Long): Float = playheadX + (ms - positionMs) * plotWidth / WINDOW_MS.toFloat()
+}
+
+internal fun pitchCanvasPlot(
+    width: Float,
+    height: Float,
+    gutterWidth: Float,
+    padY: Float,
+    usableHeight: Float,
+    minMidi: Float,
+    maxMidi: Float,
+    positionMs: Long,
+    windowStartMs: Long,
+    windowEndMs: Long,
+): PitchCanvasPlot {
+    val plotLeft = if (gutterWidth.isFinite()) gutterWidth.coerceIn(0f, (width - 1f).coerceAtLeast(0f)) else 0f
+    return PitchCanvasPlot(
+        width = width,
+        height = height,
+        plotLeft = plotLeft,
+        padY = padY,
+        usableHeight = usableHeight,
+        minMidi = minMidi,
+        maxMidi = maxMidi,
+        positionMs = positionMs,
+        windowStartMs = windowStartMs,
+        windowEndMs = windowEndMs,
+    )
+}
+
+private fun cachedPitchNoteLayout(
+    cache: MutableMap<String, TextLayoutResult>,
+    textMeasurer: TextMeasurer,
+    style: TextStyle,
+    text: String,
+): TextLayoutResult = cache.getOrPut(text) {
+    textMeasurer.measure(
+        text = AnnotatedString(text),
+        style = style,
+        maxLines = 1,
+        softWrap = false,
+    )
+}
+
 private fun verdictColor(verdict: PitchVerdict?): Color = when (verdict) {
     PitchVerdict.PERFECT -> PerfectColor
     PitchVerdict.GOOD -> GoodColor
@@ -170,6 +316,30 @@ fun KaraokePitchCanvas(
     } else {
         holder.lastComboVerdict
     }
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val noteNameStyle = remember(density) {
+        TextStyle(
+            color = Color.White.copy(alpha = 0.62f),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            fontFamily = FontFamily.Monospace,
+        )
+    }
+    val labelLayouts = remember(textMeasurer, density) { mutableMapOf<String, TextLayoutResult>() }
+    val noteNames = remember(bars) {
+        bars.mapNotNull { midiNoteName(it.midi) }.distinct()
+    }
+    val noteLeftPadPx = with(density) { 8.dp.toPx() }
+    val noteRightGapPx = with(density) { 8.dp.toPx() }
+    val noteGutterPx = remember(noteNames, noteLeftPadPx, noteRightGapPx, textMeasurer, density) {
+        pitchNoteGutterWidth(noteNames, noteLeftPadPx, noteRightGapPx) { name ->
+            cachedPitchNoteLayout(labelLayouts, textMeasurer, noteNameStyle, name).size.width.toFloat()
+        }
+    }
+    val noteLineHeightPx = remember(textMeasurer, noteNameStyle, density) {
+        cachedPitchNoteLayout(labelLayouts, textMeasurer, noteNameStyle, "C4").size.height.toFloat()
+    }
 
     Box(modifier = modifier) {
         Canvas(
@@ -178,6 +348,7 @@ fun KaraokePitchCanvas(
                 .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
                 .drawWithContent {
                     drawContent()
+                    // Edge fade applies to track content only; labels are drawn afterwards in the same DrawScope.
                     drawRect(
                         brush = Brush.horizontalGradient(
                             colorStops = arrayOf(
@@ -189,16 +360,24 @@ fun KaraokePitchCanvas(
                         ),
                         blendMode = BlendMode.DstIn,
                     )
+                    for (label in holder.noteLabels) {
+                        val layout = cachedPitchNoteLayout(labelLayouts, textMeasurer, noteNameStyle, label.text)
+                        drawText(
+                            textLayoutResult = layout,
+                            topLeft = Offset(noteLeftPadPx, label.y - layout.size.height * 0.5f),
+                        )
+                    }
                 }
         ) {
             holder.updateFrame(bars, positionMs, sungMidi, hitVerdict)
 
             val w = size.width
             val h = size.height
-            if (w <= 0f || h <= 0f) return@Canvas
+            if (w <= 0f || h <= 0f) {
+                holder.noteLabels = emptyList()
+                return@Canvas
+            }
 
-            val playheadX = w * PLAYHEAD_FRACTION
-            val pxPerMs = w / WINDOW_MS.toFloat()
             val windowStartMs = positionMs - (WINDOW_MS * PLAYHEAD_FRACTION).toLong()
             val windowEndMs = windowStartMs + WINDOW_MS
 
@@ -206,170 +385,198 @@ fun KaraokePitchCanvas(
             val usableH = (h - padY * 2f).coerceAtLeast(1f)
             val minMidi = holder.smoothedCenterMidi - holder.smoothedHalfSpan
             val maxMidi = holder.smoothedCenterMidi + holder.smoothedHalfSpan
-            val midiRange = (maxMidi - minMidi).coerceAtLeast(MIN_SEMITONE_RANGE)
-
-            fun midiToY(midi: Float): Float {
-                val norm = ((midi - minMidi) / midiRange).coerceIn(0f, 1f)
-                return padY + (1f - norm) * usableH
-            }
-
-            fun timeToX(ms: Long): Float = playheadX + (ms - positionMs) * pxPerMs
-
-            // 1. Five subtle horizontal staff lines.
-            val staffLineColor = Color.White.copy(alpha = 0.07f)
-            val staffStroke = 1.dp.toPx()
-            for (i in 0 until 5) {
-                val y = padY + usableH * (i / 4f)
-                drawLine(
-                    color = staffLineColor,
-                    start = Offset(0f, y),
-                    end = Offset(w, y),
-                    strokeWidth = staffStroke,
-                )
-            }
-
-            // 2. Reference pitch bars (capsule pills).
-            val barHeight = 10.dp.toPx()
-            val barHalfH = barHeight * 0.5f
-            val cornerRadius = CornerRadius(barHalfH, barHalfH)
-            val upcomingColor = Color.White.copy(alpha = 0.28f)
-            val sungBrush = Brush.horizontalGradient(
-                colors = listOf(
-                    PerfectColor.copy(alpha = 0.88f),
-                    GoodColor.copy(alpha = 0.92f),
-                ),
-                startX = 0f,
-                endX = playheadX,
+            val plot = pitchCanvasPlot(
+                width = w,
+                height = h,
+                gutterWidth = noteGutterPx,
+                padY = padY,
+                usableHeight = usableH,
+                minMidi = minMidi,
+                maxMidi = maxMidi,
+                positionMs = positionMs,
+                windowStartMs = windowStartMs,
+                windowEndMs = windowEndMs,
             )
 
-            for (bar in bars) {
-                if (bar.endMs < windowStartMs || bar.startMs > windowEndMs) continue
-                val leftX = timeToX(bar.startMs)
-                val rightX = timeToX(bar.endMs)
-                val barW = (rightX - leftX).coerceAtLeast(barHeight)
-                val centerY = midiToY(bar.midi)
-                val topY = centerY - barHalfH
-                val isActiveBar = positionMs >= bar.startMs && positionMs < bar.endMs
-                val isHit = isActiveBar && (hitVerdict == PitchVerdict.PERFECT || hitVerdict == PitchVerdict.GOOD)
+            val candidates = bars.mapNotNull { bar ->
+                if (bar.endMs < windowStartMs || bar.startMs > windowEndMs) return@mapNotNull null
+                val semitone = midiSemitoneOrNull(bar.midi) ?: return@mapNotNull null
+                val name = midiNoteName(bar.midi) ?: return@mapNotNull null
+                PitchNoteCandidate(
+                    midi = semitone,
+                    text = name,
+                    y = plot.midiToY(bar.midi),
+                )
+            }
+            val priorityMidi = bars.firstOrNull {
+                positionMs >= it.startMs && positionMs < it.endMs
+            }?.let { midiSemitoneOrNull(it.midi) }
+            val noteLabels = selectPitchNoteLabels(
+                candidates = candidates,
+                plotTop = plot.plotTop,
+                plotBottom = plot.plotBottom,
+                minSpacing = noteLineHeightPx + 2.dp.toPx(),
+                priorityMidi = priorityMidi,
+            )
+            // Same synchronous draw call as drawWithContent reads below; updateFrame still runs once per frame.
+            holder.noteLabels = noteLabels
+            // Only draw thin guide lines at actual selected semitone label positions.
+            val guideColor = Color.White.copy(alpha = 0.08f)
+            val guideStroke = 1.dp.toPx()
+            for (label in noteLabels) {
+                drawLine(
+                    color = guideColor,
+                    start = Offset(plot.plotLeft, label.y),
+                    end = Offset(w, label.y),
+                    strokeWidth = guideStroke,
+                )
+            }
 
-                // Soft outer glow on the currently hit bar.
-                if (isHit) {
-                    val glowColor = verdictColor(hitVerdict)
-                    val glowPad = 5.dp.toPx()
-                    drawRoundRect(
-                        color = glowColor.copy(alpha = 0.30f),
-                        topLeft = Offset(leftX - glowPad, topY - glowPad),
-                        size = Size(barW + glowPad * 2f, barHeight + glowPad * 2f),
-                        cornerRadius = CornerRadius(barHalfH + glowPad, barHalfH + glowPad),
-                    )
-                }
-
-                // Base upcoming capsule.
-                drawRoundRect(
-                    color = upcomingColor,
-                    topLeft = Offset(leftX, topY),
-                    size = Size(barW, barHeight),
-                    cornerRadius = cornerRadius,
+            clipRect(left = plot.plotLeft, top = 0f, right = w, bottom = h) {
+                // 2. Reference pitch bars (capsule pills).
+                val barHeight = 10.dp.toPx()
+                val barHalfH = barHeight * 0.5f
+                val cornerRadius = CornerRadius(barHalfH, barHalfH)
+                val upcomingColor = Color.White.copy(alpha = 0.28f)
+                val playheadX = plot.playheadX
+                val sungBrush = Brush.horizontalGradient(
+                    colors = listOf(
+                        PerfectColor.copy(alpha = 0.88f),
+                        GoodColor.copy(alpha = 0.92f),
+                    ),
+                    startX = plot.plotLeft,
+                    endX = playheadX,
                 )
 
-                // Highlighted sung portion (left of playhead).
-                if (leftX < playheadX) {
-                    val clipRight = rightX.coerceAtMost(playheadX)
-                    if (clipRight > leftX) {
-                        clipRect(left = leftX, top = topY - 1f, right = clipRight, bottom = topY + barHeight + 1f) {
-                            drawRoundRect(
-                                brush = sungBrush,
-                                topLeft = Offset(leftX, topY),
-                                size = Size(barW, barHeight),
-                                cornerRadius = cornerRadius,
-                            )
+                for (bar in bars) {
+                    if (bar.endMs < windowStartMs || bar.startMs > windowEndMs) continue
+                    val leftX = plot.timeToX(bar.startMs)
+                    val rightX = plot.timeToX(bar.endMs)
+                    val barW = (rightX - leftX).coerceAtLeast(barHeight)
+                    val centerY = plot.midiToY(bar.midi)
+                    val topY = centerY - barHalfH
+                    val isActiveBar = positionMs >= bar.startMs && positionMs < bar.endMs
+                    val isHit = isActiveBar && (hitVerdict == PitchVerdict.PERFECT || hitVerdict == PitchVerdict.GOOD)
+
+                    // Soft outer glow on the currently hit bar.
+                    if (isHit) {
+                        val glowColor = verdictColor(hitVerdict)
+                        val glowPad = 5.dp.toPx()
+                        drawRoundRect(
+                            color = glowColor.copy(alpha = 0.30f),
+                            topLeft = Offset(leftX - glowPad, topY - glowPad),
+                            size = Size(barW + glowPad * 2f, barHeight + glowPad * 2f),
+                            cornerRadius = CornerRadius(barHalfH + glowPad, barHalfH + glowPad),
+                        )
+                    }
+
+                    // Base upcoming capsule.
+                    drawRoundRect(
+                        color = upcomingColor,
+                        topLeft = Offset(leftX, topY),
+                        size = Size(barW, barHeight),
+                        cornerRadius = cornerRadius,
+                    )
+
+                    // Highlighted sung portion (left of playhead).
+                    if (leftX < playheadX) {
+                        val clipRight = rightX.coerceAtMost(playheadX)
+                        if (clipRight > leftX) {
+                            clipRect(left = leftX, top = topY - 1f, right = clipRight, bottom = topY + barHeight + 1f) {
+                                drawRoundRect(
+                                    brush = sungBrush,
+                                    topLeft = Offset(leftX, topY),
+                                    size = Size(barW, barHeight),
+                                    cornerRadius = cornerRadius,
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            // 3. Playhead vertical gradient glow line at x = width * 0.28f.
-            val haloWidth = 10.dp.toPx()
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        PerfectColor.copy(alpha = 0.22f),
-                        Color.White.copy(alpha = 0.30f),
-                        PerfectColor.copy(alpha = 0.22f),
-                        Color.Transparent,
-                    )
-                ),
-                topLeft = Offset(playheadX - haloWidth * 0.5f, 0f),
-                size = Size(haloWidth, h),
-            )
-            drawLine(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        Color(0xFFA5F3FC).copy(alpha = 0.85f),
-                        Color.White.copy(alpha = 0.95f),
-                        Color(0xFFA5F3FC).copy(alpha = 0.85f),
-                        Color.Transparent,
-                    )
-                ),
-                start = Offset(playheadX, 0f),
-                end = Offset(playheadX, h),
-                strokeWidth = 1.8.dp.toPx(),
-            )
+                // 3. Playhead vertical gradient glow line.
+                val haloWidth = 10.dp.toPx()
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            PerfectColor.copy(alpha = 0.22f),
+                            Color.White.copy(alpha = 0.30f),
+                            PerfectColor.copy(alpha = 0.22f),
+                            Color.Transparent,
+                        )
+                    ),
+                    topLeft = Offset(playheadX - haloWidth * 0.5f, 0f),
+                    size = Size(haloWidth, h),
+                )
+                drawLine(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            Color(0xFFA5F3FC).copy(alpha = 0.85f),
+                            Color.White.copy(alpha = 0.95f),
+                            Color(0xFFA5F3FC).copy(alpha = 0.85f),
+                            Color.Transparent,
+                        )
+                    ),
+                    start = Offset(playheadX, 0f),
+                    end = Offset(playheadX, h),
+                    strokeWidth = 1.8.dp.toPx(),
+                )
 
-            // 4. Real-time vocal trail polyline.
-            val trail = holder.trail
-            if (trail.size >= 2) {
-                val trailStroke = 3.dp.toPx()
-                val totalSegments = (trail.size - 1).coerceAtLeast(1)
-                for (i in 1 until trail.size) {
-                    val prev = trail[i - 1]
-                    val curr = trail[i]
-                    if (curr.positionMs - prev.positionMs > TRAIL_MAX_GAP_MS) continue
-                    val x0 = timeToX(prev.positionMs)
-                    val x1 = timeToX(curr.positionMs)
-                    if (x1 < 0f || x0 > playheadX + 4f) continue
-                    val progressAlpha = (i.toFloat() / totalSegments) * 0.72f + 0.08f
-                    drawLine(
-                        color = verdictColor(curr.verdict).copy(alpha = progressAlpha),
-                        start = Offset(x0, midiToY(prev.midi)),
-                        end = Offset(x1, midiToY(curr.midi)),
-                        strokeWidth = trailStroke,
-                        cap = StrokeCap.Round,
+                // 4. Real-time vocal trail polyline.
+                val trail = holder.trail
+                if (trail.size >= 2) {
+                    val trailStroke = 3.dp.toPx()
+                    val totalSegments = (trail.size - 1).coerceAtLeast(1)
+                    for (i in 1 until trail.size) {
+                        val prev = trail[i - 1]
+                        val curr = trail[i]
+                        if (curr.positionMs - prev.positionMs > TRAIL_MAX_GAP_MS) continue
+                        val x0 = plot.timeToX(prev.positionMs)
+                        val x1 = plot.timeToX(curr.positionMs)
+                        if (x1 < plot.plotLeft || x0 > playheadX + 4f) continue
+                        val progressAlpha = (i.toFloat() / totalSegments) * 0.72f + 0.08f
+                        drawLine(
+                            color = verdictColor(curr.verdict).copy(alpha = progressAlpha),
+                            start = Offset(x0, plot.midiToY(prev.midi)),
+                            end = Offset(x1, plot.midiToY(curr.midi)),
+                            strokeWidth = trailStroke,
+                            cap = StrokeCap.Round,
+                        )
+                    }
+                }
+
+                // 5. Real-time glowing vocal cursor dot on the playhead.
+                if (sungMidi != null && sungMidi.isFinite()) {
+                    val cursorY = plot.midiToY(holder.smoothedMidi ?: sungMidi)
+                    val dotColor = verdictColor(hitVerdict)
+                    val center = Offset(playheadX, cursorY)
+                    val outerRadius = 15.dp.toPx()
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                dotColor.copy(alpha = 0.58f),
+                                dotColor.copy(alpha = 0.16f),
+                                Color.Transparent,
+                            ),
+                            center = center,
+                            radius = outerRadius,
+                        ),
+                        radius = outerRadius,
+                        center = center,
+                    )
+                    drawCircle(
+                        color = dotColor,
+                        radius = 5.5.dp.toPx(),
+                        center = center,
+                    )
+                    drawCircle(
+                        color = Color.White,
+                        radius = 2.6.dp.toPx(),
+                        center = center,
                     )
                 }
-            }
-
-            // 5. Real-time glowing vocal cursor dot on the playhead.
-            if (sungMidi != null && sungMidi.isFinite()) {
-                val cursorY = midiToY(holder.smoothedMidi ?: sungMidi)
-                val dotColor = verdictColor(hitVerdict)
-                val center = Offset(playheadX, cursorY)
-                val outerRadius = 15.dp.toPx()
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            dotColor.copy(alpha = 0.58f),
-                            dotColor.copy(alpha = 0.16f),
-                            Color.Transparent,
-                        ),
-                        center = center,
-                        radius = outerRadius,
-                    ),
-                    radius = outerRadius,
-                    center = center,
-                )
-                drawCircle(
-                    color = dotColor,
-                    radius = 5.5.dp.toPx(),
-                    center = center,
-                )
-                drawCircle(
-                    color = Color.White,
-                    radius = 2.6.dp.toPx(),
-                    center = center,
-                )
             }
         }
 

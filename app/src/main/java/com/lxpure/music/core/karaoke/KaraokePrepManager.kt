@@ -607,7 +607,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                 null
             }
             if (cachedPitch != null) {
-                val effectivePitch = if (cachedPitch.version < 2) {
+                val effectivePitch = if (cachedPitch.version < 3) {
                     upgradeLegacyPitchTrack(karaokeStore.loadConfig(), stemKey, pitchFile, cachedPitch)
                 } else {
                     cachedPitch
@@ -778,7 +778,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                     json.decodeFromString<PitchTrack>(pitchFile.readText(Charsets.UTF_8))
                 }.getOrNull()
                 if (cachedPitch != null) {
-                    val effectivePitch = if (cachedPitch.version < 2) {
+                    val effectivePitch = if (cachedPitch.version < 3) {
                         upgradeLegacyPitchTrack(config, stemKey, pitchFile, cachedPitch)
                     } else {
                         cachedPitch
@@ -902,8 +902,8 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
     }
 
     /**
-     * Upgrades a cached legacy v1 pitch track: re-downloads a fresh v2 pitch.json when
-     * the server is configured, otherwise smooths the cached bars locally and rewrites it.
+     * Upgrades a cached older pitch track: re-downloads a fresh v3 pitch.json when
+     * the server is configured, falling back to the cached track (or smoothing legacy v1 bars).
      */
     private fun upgradeLegacyPitchTrack(
         config: KaraokeServerConfig,
@@ -916,7 +916,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
             val downloaded = runCatching {
                 serverClient.downloadStemAsset(config, stemKey, "pitch.json", pitchTmp).getOrThrow()
                 val parsed = json.decodeFromString<PitchTrack>(pitchTmp.readText(Charsets.UTF_8))
-                if (parsed.version >= 2) {
+                if (parsed.version >= 3) {
                     replaceFileAtomically(pitchTmp, pitchFile)
                     parsed
                 } else {
@@ -926,6 +926,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
             runCatching { pitchTmp.delete() }
             if (downloaded != null) return downloaded
         }
+        if (cachedPitch.version >= 2) return cachedPitch
         val smoothed = smoothPitchTrack(cachedPitch)
         runCatching {
             pitchTmp.writeText(json.encodeToString(smoothed), Charsets.UTF_8)

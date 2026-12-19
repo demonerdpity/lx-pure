@@ -757,8 +757,25 @@ fun MobileKaraokeScreen(
                             KaraokeJson.decodeFromString<PitchTrack>(pitchFile.readText(Charsets.UTF_8))
                         }.getOrNull()
                         if (cachedPitch != null) {
+                            val effectivePitch = if (cachedPitch.version < 3 && config.isConfigured) {
+                                val pitchUpgradeTmp = File(cacheDir, "pitch.json.tmp")
+                                val refreshed = runCatching {
+                                    serverClient.downloadStemAsset(config, stemKey, "pitch.json", pitchUpgradeTmp).getOrThrow()
+                                    val parsed = KaraokeJson.decodeFromString<PitchTrack>(pitchUpgradeTmp.readText(Charsets.UTF_8))
+                                    if (parsed.version >= 3) {
+                                        replaceFileAtomically(pitchUpgradeTmp, pitchFile)
+                                        parsed
+                                    } else {
+                                        null
+                                    }
+                                }.getOrNull()
+                                runCatching { pitchUpgradeTmp.delete() }
+                                refreshed ?: cachedPitch
+                            } else {
+                                cachedPitch
+                            }
                             cacheDir.setLastModified(System.currentTimeMillis())
-                            return@withContext PreparedKaraokeAssets(accFile, vocFile, cachedPitch, StemSource.CLOUD)
+                            return@withContext PreparedKaraokeAssets(accFile, vocFile, effectivePitch, StemSource.CLOUD)
                         }
                     }
                 }

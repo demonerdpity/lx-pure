@@ -331,6 +331,10 @@ internal fun streamMixedPcm(
 ) {
     val totalFrames = accStereoF32Pcm.length() / STEREO_F32_BYTES_PER_FRAME
     if (totalFrames <= 0L) return
+    val gainSum = mix.accGain + mix.vocalGain
+    val headroom = if (gainSum > 1.15f) 1.15f / gainSum else 1f
+    val effAccGain = mix.accGain * headroom
+    val effVocalGain = mix.vocalGain * headroom
     val reverb = FreeverbProcessor(sampleRate)
     reverb.beginStream(mix.reverb)
 
@@ -371,10 +375,10 @@ internal fun streamMixedPcm(
 
                 accBuffer.clear()
                 for (i in 0 until frames) {
-                    val accLeft = accBuffer.float * mix.accGain
-                    val accRight = accBuffer.float * mix.accGain
-                    val left = softClip(accLeft + vocalWetLeft[i] * mix.vocalGain)
-                    val right = softClip(accRight + vocalWetRight[i] * mix.vocalGain)
+                    val accLeft = accBuffer.float * effAccGain
+                    val accRight = accBuffer.float * effAccGain
+                    val left = softClip(accLeft + vocalWetLeft[i] * effVocalGain)
+                    val right = softClip(accRight + vocalWetRight[i] * effVocalGain)
                     mixedShorts[i * 2] = (left * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
                     mixedShorts[i * 2 + 1] = (right * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
                 }
