@@ -90,6 +90,30 @@ data class KaraokeRecord(
 )
 
 @Serializable
+data class KaraokePlaylistItem(
+    @SerialName("song_key") val songKey: String,
+    @SerialName("stem_key") val stemKey: String,
+    val title: String,
+    val artist: String,
+    val album: String = "",
+    @SerialName("cover_url") val coverUrl: String = "",
+    @SerialName("duration_ms") val durationMs: Long = 0L,
+    @SerialName("track_json") val trackJson: String = "{}",
+    @SerialName("added_at") val addedAt: Long = 0L,
+    @SerialName("updated_at") val updatedAt: Long = 0L,
+    @Serializable(with = FlexibleBooleanSerializer::class) val deleted: Boolean = false,
+    @SerialName("stem_ready") val stemReady: Boolean = false,
+)
+
+enum class KaraokeQueueItemStatus { PENDING, QUEUED, PREPARING, READY_LOCAL, READY_CLOUD, FAILED }
+
+data class KaraokeQueueProgress(
+    val status: KaraokeQueueItemStatus,
+    val progress: Float = 0f,
+    val detail: String = "",
+)
+
+@Serializable
 data class LatencyProfile(
     @SerialName("profile_key") val profileKey: String,
     @SerialName("device_os") val deviceOs: String,

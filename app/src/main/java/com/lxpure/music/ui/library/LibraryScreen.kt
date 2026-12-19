@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -81,7 +82,10 @@ fun LibraryScreen(
     onOpenPlaylist: (UserPlaylist) -> Unit,
     onPlayTrack: (Track) -> Unit,
     onCreatePlaylist: (String) -> Unit,
-    onImportExternalPlaylist: (String) -> Unit
+    onImportExternalPlaylist: (String) -> Unit,
+    karaokePlaylistCount: Int = 0,
+    karaokeReadyCount: Int = 0,
+    onOpenKaraokePlaylist: (() -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -238,6 +242,62 @@ fun LibraryScreen(
                         onClick = { onOpenCollection(LibraryCollectionType.HISTORY) },
                         modifier = Modifier.weight(1f)
                     )
+                }
+                if (onOpenKaraokePlaylist != null) {
+                    GlassCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 18.dp,
+                        onClick = onOpenKaraokePlaylist
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    Brush.horizontalGradient(
+                                        listOf(
+                                            Color(0xFF38BDF8).copy(alpha = 0.16f),
+                                            Color(0xFFA78BFA).copy(alpha = 0.10f)
+                                        )
+                                    )
+                                )
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF38BDF8).copy(alpha = 0.18f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Mic,
+                                    contentDescription = null,
+                                    tint = Color(0xFF38BDF8),
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "卡拉OK 歌单",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = lxColors.textPrimary
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "$karaokePlaylistCount 首 · $karaokeReadyCount 首已就绪",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = lxColors.textSecondary
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.ChevronRight,
+                                contentDescription = null,
+                                tint = lxColors.textTertiary
+                            )
+                        }
+                    }
                 }
             }
         }

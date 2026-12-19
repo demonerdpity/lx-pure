@@ -71,6 +71,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -90,6 +91,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowInsetsControllerCompat
 import com.lxpure.music.core.karaoke.KaraokePrepJobState
+import com.lxpure.music.core.karaoke.KaraokeQueueItemStatus
+import com.lxpure.music.core.karaoke.karaokeSongKey
 import com.lxpure.music.core.update.AppUpdateState
 import com.lxpure.music.data.repository.CreatePlaylistResult
 import com.lxpure.music.data.repository.LibraryRepository
@@ -115,6 +118,7 @@ import com.lxpure.music.ui.discover.DiscoverScreen
 import com.lxpure.music.ui.discover.DiscoverSessionState
 import com.lxpure.music.ui.discover.OnlinePlaylistDetailScreen
 import com.lxpure.music.ui.discover.normalizeDiscoverSource
+import com.lxpure.music.ui.karaoke.MobileKaraokePlaylistScreen
 import com.lxpure.music.ui.karaoke.MobileKaraokeScreen
 import com.lxpure.music.ui.library.CollectionDetailScreen
 import com.lxpure.music.ui.library.DownloadsDetailScreen
@@ -149,6 +153,7 @@ private sealed interface SubRoute {
     data class OnlinePlaylistDetail(val playlist: OnlinePlaylist) : SubRoute
     data class LeaderboardDetail(val board: LeaderboardItem) : SubRoute
     data class AlbumDetail(val track: Track) : SubRoute
+    data object KaraokePlaylist : SubRoute
     data object Settings : SubRoute
     data object SourceManager : SubRoute
 }
@@ -209,6 +214,19 @@ private fun LxPureRoot(container: AppContainer) {
     val isScanningLocal by container.localMusicScanner.isScanning.collectAsState()
     val updateState by container.appUpdateManager.state.collectAsState()
     val karaokePrep by container.karaokePrepManager.activeJob.collectAsState()
+    val karaokePlaylist by container.karaokePrepManager.playlistItems.collectAsState()
+    val karaokeQueueStatuses by container.karaokePrepManager.queueStatuses.collectAsState()
+    val latestSettings = rememberUpdatedState(settings)
+    val latestDownloads = rememberUpdatedState(downloads)
+    val resolveKaraokeAudio: suspend (Track) -> File? = { track ->
+        resolveTrackAudioFileForKaraoke(
+            context = context,
+            container = container,
+            track = track,
+            preferredQuality = latestSettings.value.preferredQuality,
+            downloadedRecords = latestDownloads.value.associateBy { it.trackId }
+        )
+    }
 
     var activeTab by remember { mutableStateOf(BottomTab.LIBRARY) }
     var discoverSource by rememberSaveable { mutableStateOf(MusicSource.WY) }
@@ -424,6 +442,7 @@ private fun LxPureRoot(container: AppContainer) {
                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+        container.karaokePrepManager.loadAndSyncPlaylist(resolveKaraokeAudio)
     }
 
     LaunchedEffect(Unit) {
@@ -617,7 +636,15 @@ private fun LxPureRoot(container: AppContainer) {
                                     isImportingPlaylist = false
                                 }
                             }
-                        }
+                        },
+                        karaokePlaylistCount = karaokePlaylist.size,
+                        karaokeReadyCount = karaokePlaylist.count { item ->
+                            val status = karaokeQueueStatuses[item.songKey]?.status
+                            status == KaraokeQueueItemStatus.READY_LOCAL ||
+                                status == KaraokeQueueItemStatus.READY_CLOUD ||
+                                (status == null && item.stemReady)
+                        },
+                        onOpenKaraokePlaylist = { backStack.add(SubRoute.KaraokePlaylist) }
                     )
 
                     BottomTab.DISCOVER -> DiscoverScreen(
@@ -1048,6 +1075,28 @@ private fun LxPureRoot(container: AppContainer) {
                         )
                     }
 
+                    SubRoute.KaraokePlaylist -> MobileKaraokePlaylistScreen(
+                        items = karaokePlaylist,
+                        statuses = karaokeQueueStatuses,
+                        bottomPadding = contentBottomPadding,
+                        onBack = { popBackStack() },
+                        onRefresh = {
+                            container.karaokePrepManager.retryUnreadyInPlaylist(resolveKaraokeAudio)
+                            showToast("正在刷新卡拉OK歌单并重新排队…")
+                        },
+                        onStartKaraoke = { item ->
+                            val track = container.karaokePrepManager.decodeTrack(item)
+                            if (playerState.isPlaying) {
+                                container.playerController.togglePlayPause()
+                            }
+                            karaokeTrack = track
+                        },
+                        onRemove = { item ->
+                            container.karaokePrepManager.removeFromKaraokePlaylist(item.songKey)
+                            showToast("已移出卡拉OK歌单")
+                        }
+                    )
+
                     SubRoute.Settings -> SettingsScreen(
                         settings = settings,
                         sources = sources,
@@ -1358,6 +1407,8 @@ private fun LxPureRoot(container: AppContainer) {
         actionSheetTrack?.let { track ->
             val activePlaylistId = (backStack.lastOrNull() as? SubRoute.UserPlaylistDetail)?.playlistId
             val activeUserPlaylist = activePlaylistId?.let { id -> playlists.firstOrNull { it.id == id } }
+            val actionSongKey = karaokeSongKey(track.title, track.artist)
+            val inKaraokePlaylist = karaokePlaylist.any { it.songKey == actionSongKey }
             TrackActionSheet(
                 track = track,
                 isFavorite = track.id in favoriteIds,
@@ -1383,6 +1434,16 @@ private fun LxPureRoot(container: AppContainer) {
                         )
                     }
                     showToast("正在后台准备《${track.title}》K 歌伴奏…")
+                },
+                isInKaraokePlaylist = inKaraokePlaylist,
+                onToggleKaraokePlaylist = {
+                    if (inKaraokePlaylist) {
+                        container.karaokePrepManager.removeFromKaraokePlaylist(actionSongKey)
+                        showToast("已移出卡拉OK歌单")
+                    } else {
+                        container.karaokePrepManager.addToKaraokePlaylist(track, resolveKaraokeAudio)
+                        showToast("已加入卡拉OK歌单，正在后台排队解析《${track.title}》")
+                    }
                 },
                 onMoveWithinPlaylist = activeUserPlaylist?.let { playlist ->
                     { direction ->

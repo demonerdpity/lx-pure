@@ -30,6 +30,18 @@ private data class RecordPushResponse(
 )
 
 @Serializable
+private data class PlaylistResponse(
+    @SerialName("server_time") val serverTime: Long = 0,
+    val items: List<KaraokePlaylistItem> = emptyList(),
+)
+
+@Serializable
+private data class PlaylistPushResponse(
+    val ok: Boolean = false,
+    val item: KaraokePlaylistItem? = null,
+)
+
+@Serializable
 private data class LatencyProfilesResponse(
     val profiles: List<LatencyProfile> = emptyList(),
 )
@@ -204,6 +216,50 @@ class KaraokeServerClient(
     fun deleteRecord(config: KaraokeServerConfig, recordId: String): Result<Unit> = runCatching {
         val request = requestBuilder(config, apiUrl(config, "records", recordId)).delete().build()
         executeForBody(request)
+        Unit
+    }
+
+    /** GET /api/v1/playlist?since=; returns (server_time, items). */
+    fun pullPlaylist(
+        config: KaraokeServerConfig,
+        since: Long = 0L,
+    ): Result<Pair<Long, List<KaraokePlaylistItem>>> = runCatching {
+        val url = apiUrl(config, "playlist").newBuilder()
+            .addQueryParameter("since", since.coerceAtLeast(0L).toString())
+            .build()
+        val request = requestBuilder(config, url).get().build()
+        val response = json.decodeFromString<PlaylistResponse>(executeForBody(request))
+        response.serverTime to response.items
+    }
+
+    /** POST /api/v1/playlist; returns the server's canonical stored item (with stem_ready). */
+    fun pushPlaylistItem(
+        config: KaraokeServerConfig,
+        item: KaraokePlaylistItem,
+    ): Result<KaraokePlaylistItem> = runCatching {
+        val body = json.encodeToString(item)
+            .toRequestBody("application/json; charset=utf-8".toMediaType())
+        val request = requestBuilder(config, apiUrl(config, "playlist")).post(body).build()
+        val response = json.decodeFromString<PlaylistPushResponse>(executeForBody(request))
+        response.item ?: throw IllegalStateException("Karaoke 服务未返回歌单条目")
+    }
+
+    /** DELETE /api/v1/playlist/{songKey} (server writes a soft-delete tombstone). */
+    fun deletePlaylistItem(
+        config: KaraokeServerConfig,
+        songKey: String,
+    ): Result<Unit> = runCatching {
+        val request = requestBuilder(config, apiUrl(config, "playlist", songKey)).delete().build()
+        httpClient.newCall(request).execute().use { response ->
+            if (response.code != 404) {
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IllegalStateException(
+                        "Karaoke 服务请求失败（HTTP ${response.code}）：${body.take(300)}"
+                    )
+                }
+            }
+        }
         Unit
     }
 

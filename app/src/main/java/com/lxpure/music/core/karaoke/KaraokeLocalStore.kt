@@ -19,6 +19,7 @@ class KaraokeLocalStore(private val rootDir: File) {
     private val configFile: File get() = File(rootDir, "karaoke-config.json")
     private val recordsFile: File get() = File(rootDir, "karaoke-records.json")
     private val latencyFile: File get() = File(rootDir, "karaoke-latency.json")
+    private val playlistFile: File get() = File(rootDir, "karaoke-playlist.json")
 
     private inline fun <reified T> readJsonOrNull(file: File): T? {
         if (!file.isFile) return null
@@ -81,6 +82,61 @@ class KaraokeLocalStore(private val rootDir: File) {
         if (path.isNullOrBlank()) return
         if (records.any { !it.deleted && it.localAudioPath == path }) return
         runCatching { File(path).delete() }
+    }
+
+    private fun loadPlaylistInternal(): List<KaraokePlaylistItem> =
+        readJsonOrNull<List<KaraokePlaylistItem>>(playlistFile).orEmpty()
+
+    private fun writePlaylist(items: List<KaraokePlaylistItem>) {
+        writeJson(playlistFile, json.encodeToString(items))
+    }
+
+    fun listPlaylist(): List<KaraokePlaylistItem> =
+        loadPlaylistInternal()
+            .filter { !it.deleted }
+            .sortedByDescending { it.addedAt }
+
+    fun addToPlaylist(item: KaraokePlaylistItem): KaraokePlaylistItem {
+        val existing = loadPlaylistInternal()
+        val previous = existing.firstOrNull { it.songKey == item.songKey }
+        val now = System.currentTimeMillis()
+        val saved = item.copy(
+            addedAt = when {
+                previous == null || previous.deleted -> item.addedAt.takeIf { it > 0L } ?: now
+                previous.addedAt > 0L -> previous.addedAt
+                else -> item.addedAt
+            },
+            updatedAt = maxOf(item.updatedAt.takeIf { it > 0L } ?: now, (previous?.updatedAt ?: 0L) + 1L),
+            deleted = false,
+            stemReady = if (item.stemReady) true else previous?.takeIf { !it.deleted }?.stemReady ?: false,
+        )
+        writePlaylist(existing.filterNot { it.songKey == saved.songKey } + saved)
+        return saved
+    }
+
+    fun removeFromPlaylist(songKey: String) {
+        val existing = loadPlaylistInternal()
+        val target = existing.firstOrNull { it.songKey == songKey } ?: return
+        val tombstone = target.copy(
+            deleted = true,
+            updatedAt = maxOf(System.currentTimeMillis(), target.updatedAt + 1L),
+            stemReady = false,
+        )
+        writePlaylist(existing.map { if (it.songKey == songKey) tombstone else it })
+    }
+
+    /** Merges server playlist items with last-writer-wins semantics and returns active local items. */
+    fun mergeRemotePlaylist(remoteItems: List<KaraokePlaylistItem>): List<KaraokePlaylistItem> {
+        val merged = loadPlaylistInternal().associateBy { it.songKey }.toMutableMap()
+        for (remote in remoteItems) {
+            val local = merged[remote.songKey]
+            if (local == null || remote.updatedAt >= local.updatedAt) {
+                merged[remote.songKey] = remote
+            }
+        }
+        val all = merged.values.toList()
+        writePlaylist(all)
+        return all.filter { !it.deleted }.sortedByDescending { it.addedAt }
     }
 
     private fun loadLatencyProfilesInternal(): List<LatencyProfile> =
