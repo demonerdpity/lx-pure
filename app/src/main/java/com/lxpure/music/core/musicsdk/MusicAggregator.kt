@@ -51,7 +51,13 @@ class MusicAggregator(httpClient: OkHttpClient) {
             val resolvedArtistNames = primary.artistNames.ifEmpty {
                 alternates.firstOrNull { it.artistNames.isNotEmpty() }?.artistNames.orEmpty()
             }
-            return primary.copy(alternates = alternates, artistNames = resolvedArtistNames)
+            val resolvedCoverUrl = primary.coverUrl?.takeIf { it.isNotBlank() }
+                ?: alternates.firstNotNullOfOrNull { it.coverUrl?.takeIf { url -> url.isNotBlank() } }
+            return primary.copy(
+                alternates = alternates,
+                artistNames = resolvedArtistNames,
+                coverUrl = resolvedCoverUrl
+            )
         }
 
         internal fun normalizeText(str: String): String =
@@ -263,13 +269,18 @@ class MusicAggregator(httpClient: OkHttpClient) {
             else -> null
         }
         if (direct != null && direct.tracks.isNotEmpty()) {
-            val tracks = if (direct.tracks.any { it.id == track.id }) {
+            val cover = direct.playlist.coverUrl.ifBlank {
+                track.coverUrl?.takeIf { it.isNotBlank() }.orEmpty()
+            }
+            val rawTracks = if (direct.tracks.any { it.id == track.id || isTrackMatch(track, it) }) {
                 direct.tracks.distinctBy { it.id }
             } else {
                 (direct.tracks + track).distinctBy { it.id }
             }
-            val cover = direct.playlist.coverUrl.ifBlank {
-                track.coverUrl?.takeIf { it.isNotBlank() }.orEmpty()
+            val tracks = if (cover.isNotBlank()) {
+                rawTracks.map { if (it.coverUrl.isNullOrBlank()) it.copy(coverUrl = cover) else it }
+            } else {
+                rawTracks
             }
             return Result.success(
                 PlaylistDetailResult(
@@ -295,8 +306,8 @@ class MusicAggregator(httpClient: OkHttpClient) {
                 (targetAlbum.isNotEmpty() && normalizeText(candidate.album) == targetAlbum)
 
         val exactMatches = searched.filter(::matchesAlbum)
-        val tracks = if (exactMatches.size >= 2) {
-            (listOf(track) + exactMatches).distinctBy { it.id }
+        val picked = if (exactMatches.size >= 2) {
+            exactMatches
         } else {
             val trackArtistTokens = artistTokens(track.artist)
             val relaxed = searched.filter { cand ->
@@ -309,14 +320,23 @@ class MusicAggregator(httpClient: OkHttpClient) {
                         trackArtistTokens.any { ft -> ct == ft || ct.contains(ft) || ft.contains(ct) }
                     })
             }
-            (listOf(track) + relaxed).distinctBy { it.id }
+            (exactMatches + relaxed).distinctBy { it.id }
         }
+        val dedupedPicked = picked.filter { cand ->
+            cand.id != track.id && !isTrackMatch(track, cand)
+        }
+        val rawTracks = (listOf(track) + dedupedPicked).distinctBy { it.id }
 
         val resolvedAlbumName = track.album.trim().ifBlank {
-            tracks.firstNotNullOfOrNull { it.album.takeIf { a -> a.isNotBlank() } }.orEmpty()
+            rawTracks.firstNotNullOfOrNull { it.album.takeIf { a -> a.isNotBlank() } }.orEmpty()
         }.ifBlank { "专辑" }
         val cover = track.coverUrl?.takeIf { it.isNotBlank() }
-            ?: tracks.firstNotNullOfOrNull { it.coverUrl?.takeIf { u -> u.isNotBlank() } }
+            ?: rawTracks.firstNotNullOfOrNull { it.coverUrl?.takeIf { u -> u.isNotBlank() } }
+        val tracks = if (!cover.isNullOrBlank()) {
+            rawTracks.map { if (it.coverUrl.isNullOrBlank()) it.copy(coverUrl = cover) else it }
+        } else {
+            rawTracks
+        }
         val meta = OnlinePlaylist(
             id = albumId.ifBlank { albumMid }.ifBlank { normalizeText(resolvedAlbumName).ifBlank { track.id } },
             name = resolvedAlbumName,

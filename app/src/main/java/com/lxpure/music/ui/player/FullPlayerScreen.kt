@@ -3,6 +3,7 @@ package com.lxpure.music.ui.player
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -182,6 +183,25 @@ fun FullPlayerScreen(
     }
     val pagerState = rememberPagerState(initialPage = 2, pageCount = { 3 })
     val scope = rememberCoroutineScope()
+    var isPageContentScrolling by remember { mutableStateOf(false) }
+    var showTopControls by remember { mutableStateOf(true) }
+    LaunchedEffect(pagerState.currentPage) {
+        isPageContentScrolling = false
+    }
+    val isActivelySliding = pagerState.isScrollInProgress || isPageContentScrolling
+    LaunchedEffect(isActivelySliding) {
+        if (isActivelySliding) {
+            showTopControls = false
+        } else {
+            delay(380L)
+            showTopControls = true
+        }
+    }
+    val topControlsAlpha by animateFloatAsState(
+        targetValue = if (showTopControls) 1f else 0f,
+        animationSpec = tween(durationMillis = if (showTopControls) 220 else 130),
+        label = "topControlsAlpha"
+    )
     var showTranslation by remember(showTranslationDefault) { mutableStateOf(showTranslationDefault) }
     var showQualitySheet by remember { mutableStateOf(false) }
     var showSleepSheet by remember { mutableStateOf(false) }
@@ -233,7 +253,7 @@ fun FullPlayerScreen(
                 .padding(horizontal = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Drag-to-collapse top header
+            // Drag-to-collapse single-row compact top header (auto-hides center pills while sliding/scrolling)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -252,13 +272,13 @@ fun FullPlayerScreen(
                             }
                         )
                     }
-                    .padding(top = 8.dp, bottom = 6.dp)
+                    .padding(top = 6.dp, bottom = 4.dp)
             ) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .width(38.dp)
-                        .height(4.dp)
+                        .width(36.dp)
+                        .height(3.5.dp)
                         .clip(CircleShape)
                         .background(Color.White.copy(alpha = 0.28f))
                 )
@@ -266,46 +286,93 @@ fun FullPlayerScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 12.dp),
+                        .padding(top = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    IconButton(onClick = onCollapse) {
+                    IconButton(
+                        onClick = onCollapse,
+                        modifier = Modifier.size(36.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.KeyboardArrowDown,
                             contentDescription = "收起播放页",
                             tint = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(30.dp)
+                            modifier = Modifier.size(26.dp)
                         )
                     }
 
-                    // Minimalist source & quality badge pill
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color.White.copy(alpha = 0.12f),
-                        modifier = Modifier.clickable {
-                            if (!track.isLocal) showQualitySheet = true
-                        }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .graphicsLayer { alpha = topControlsAlpha },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
                     ) {
+                        // Compact 3-page switcher: 专辑 | 歌词 | 封面
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.White.copy(alpha = 0.09f))
+                                .padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(1.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            listOf("专辑", "歌词", "封面").forEachIndexed { index, label ->
+                                val selected = pagerState.currentPage == index
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(if (selected) Color.White.copy(alpha = 0.18f) else Color.Transparent)
+                                        .clickable(
+                                            enabled = showTopControls,
+                                            role = Role.Button
+                                        ) {
+                                            scope.launch { pagerState.animateScrollToPage(index) }
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                        ),
+                                        color = if (selected) Color.White else Color.White.copy(alpha = 0.56f),
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+
+                        // Compact source & quality badge pill on the same row
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color.White.copy(alpha = 0.11f),
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .clickable(enabled = showTopControls && !track.isLocal) {
+                                    showQualitySheet = true
+                                }
                         ) {
                             Text(
                                 text = buildString {
                                     append(state.activeProviderName ?: track.source.displayName)
-                                    state.activeQualityBadge?.let { append(" · $it") }
+                                    state.activeQualityBadge?.let { append("·$it") }
                                 },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White.copy(alpha = 0.9f),
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                color = Color.White.copy(alpha = 0.88f),
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.5.dp)
                             )
                         }
                     }
 
-                    IconButton(onClick = { showSleepSheet = true }) {
+                    IconButton(
+                        onClick = { showSleepSheet = true },
+                        modifier = Modifier.size(36.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.Bedtime,
                             contentDescription = "睡眠定时",
@@ -314,40 +381,7 @@ fun FullPlayerScreen(
                             } else {
                                 Color.White.copy(alpha = 0.72f)
                             },
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-            }
-
-            // Lightweight 3-page tab indicator: 专辑/作者 · 歌词 · 封面
-            Row(
-                modifier = Modifier
-                    .padding(top = 6.dp, bottom = 4.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(Color.White.copy(alpha = 0.08f))
-                    .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                listOf("专辑/作者", "歌词", "封面").forEachIndexed { index, label ->
-                    val selected = pagerState.currentPage == index
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(if (selected) Color.White.copy(alpha = 0.16f) else Color.Transparent)
-                            .clickable(role = Role.Button) {
-                                scope.launch { pagerState.animateScrollToPage(index) }
-                            }
-                            .padding(horizontal = 14.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                            ),
-                            color = if (selected) Color.White else Color.White.copy(alpha = 0.52f),
-                            maxLines = 1
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -368,6 +402,7 @@ fun FullPlayerScreen(
                         preferredQuality = preferredQuality,
                         onAlbumClick = onAlbumClick,
                         onArtistClick = onArtistClick,
+                        onScrollingChanged = { scrolling -> isPageContentScrolling = scrolling },
                         modifier = Modifier.fillMaxSize()
                     )
                     1 -> ImmersiveLyricsView(
@@ -376,6 +411,7 @@ fun FullPlayerScreen(
                         showTranslation = showTranslation,
                         onSeekTo = onSeekLyric,
                         onTapEmpty = { scope.launch { pagerState.animateScrollToPage(2) } },
+                        onScrollingChanged = { scrolling -> isPageContentScrolling = scrolling },
                         modifier = Modifier.fillMaxSize()
                     )
                     else -> BoxWithConstraints(
@@ -1564,8 +1600,13 @@ private fun PlayerAlbumArtistPage(
     preferredQuality: AudioQuality,
     onAlbumClick: (Track) -> Unit,
     onArtistClick: (String) -> Unit,
+    onScrollingChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val scrollState = rememberScrollState()
+    LaunchedEffect(scrollState.isScrollInProgress) {
+        onScrollingChanged(scrollState.isScrollInProgress)
+    }
     val artists = remember(track.artist, track.artistNames) {
         ArtistParser.extractArtists(track)
     }
@@ -1596,7 +1637,7 @@ private fun PlayerAlbumArtistPage(
 
     Column(
         modifier = modifier
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(top = 10.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -1842,6 +1883,7 @@ private fun ImmersiveLyricsView(
     showTranslation: Boolean,
     onSeekTo: (Long) -> Unit,
     onTapEmpty: () -> Unit,
+    onScrollingChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val lines = state.lyrics.lines
@@ -1849,6 +1891,10 @@ private fun ImmersiveLyricsView(
     val density = LocalDensity.current
     val isDragged by listState.interactionSource.collectIsDraggedAsState()
     var userScrollCooldown by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isDragged) {
+        onScrollingChanged(isDragged)
+    }
 
     LaunchedEffect(state.currentTrack?.id) {
         userScrollCooldown = false
