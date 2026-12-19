@@ -2,7 +2,7 @@ package com.lxpure.music.core.karaoke
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.media.AcousticEchoCanceler
+import android.media.audiofx.AcousticEchoCanceler
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
