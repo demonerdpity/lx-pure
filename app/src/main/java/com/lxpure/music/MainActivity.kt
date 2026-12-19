@@ -39,13 +39,18 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarData
@@ -84,6 +89,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowInsetsControllerCompat
+import com.lxpure.music.core.karaoke.KaraokePrepJobState
 import com.lxpure.music.core.update.AppUpdateState
 import com.lxpure.music.data.repository.CreatePlaylistResult
 import com.lxpure.music.data.repository.LibraryRepository
@@ -129,6 +135,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.File
+import kotlin.math.roundToInt
 
 private enum class BottomTab(val label: String, val icon: ImageVector) {
     LIBRARY("音乐库", Icons.Rounded.LibraryMusic),
@@ -201,6 +208,7 @@ private fun LxPureRoot(container: AppContainer) {
     val localTracks by container.localMusicScanner.localTracks.collectAsState()
     val isScanningLocal by container.localMusicScanner.isScanning.collectAsState()
     val updateState by container.appUpdateManager.state.collectAsState()
+    val karaokePrep by container.karaokePrepManager.activeJob.collectAsState()
 
     var activeTab by remember { mutableStateOf(BottomTab.LIBRARY) }
     var discoverSource by rememberSaveable { mutableStateOf(MusicSource.WY) }
@@ -1123,6 +1131,27 @@ private fun LxPureRoot(container: AppContainer) {
                     ) {
                         Spacer(Modifier.height(8.dp))
 
+                        val prepJob = karaokePrep
+                        if (prepJob != null && karaokeTrack == null) {
+                            KaraokePrepCapsule(
+                                job = prepJob,
+                                onOpenKaraoke = {
+                                    if (prepJob.isReady && playerState.isPlaying) {
+                                        container.playerController.togglePlayPause()
+                                    }
+                                    karaokeTrack = prepJob.track
+                                },
+                                onDismiss = {
+                                    if (prepJob.isReady || prepJob.error != null) {
+                                        container.karaokePrepManager.dismissBanner()
+                                    } else {
+                                        container.karaokePrepManager.cancel()
+                                    }
+                                }
+                            )
+                            Spacer(Modifier.height(6.dp))
+                        }
+
                         if (hasCurrentTrack) {
                             FloatingMiniPlayer(
                                 state = playerState,
@@ -1247,11 +1276,13 @@ private fun LxPureRoot(container: AppContainer) {
             }
 
             karaokeTrack?.let { track ->
+                val isCurrentPlayerTrack = playerState.currentTrack?.id == track.id
                 MobileKaraokeScreen(
                     track = track,
-                    lyrics = playerState.lyrics,
+                    lyrics = if (isCurrentPlayerTrack) playerState.lyrics else ParsedLyrics(),
                     ambientPalette = playerState.ambientPalette,
                     karaokeStore = container.karaokeStore,
+                    prepManager = container.karaokePrepManager,
                     resolveAudioFile = {
                         resolveTrackAudioFileForKaraoke(
                             context = context,
@@ -1262,7 +1293,7 @@ private fun LxPureRoot(container: AppContainer) {
                         )
                     },
                     resolveLyrics = {
-                        val current = playerState.lyrics
+                        val current = if (playerState.currentTrack?.id == track.id) playerState.lyrics else ParsedLyrics()
                         if (!current.isEmpty) {
                             current
                         } else {
@@ -1341,6 +1372,18 @@ private fun LxPureRoot(container: AppContainer) {
                 },
                 onAddToPlaylist = { addToPlaylistTrack = track },
                 onDownload = { triggerTrackDownload(track) },
+                onPrepareKaraoke = {
+                    container.karaokePrepManager.startOrReuse(track) {
+                        resolveTrackAudioFileForKaraoke(
+                            context = context,
+                            container = container,
+                            track = track,
+                            preferredQuality = settings.preferredQuality,
+                            downloadedRecords = downloads.associateBy { it.trackId }
+                        )
+                    }
+                    showToast("正在后台准备《${track.title}》K 歌伴奏…")
+                },
                 onMoveWithinPlaylist = activeUserPlaylist?.let { playlist ->
                     { direction ->
                         scope.launch {
@@ -1397,6 +1440,76 @@ private fun LxPureRoot(container: AppContainer) {
                     }
                 }
             )
+        }
+    }
+}
+
+@Composable
+private fun KaraokePrepCapsule(
+    job: KaraokePrepJobState,
+    onOpenKaraoke: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val lxColors = LocalLxColors.current
+    val isReady = job.isReady
+    val hasError = job.error != null && !isReady
+    val progress = job.progress.coerceIn(0f, 1f)
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = if (lxColors.isDark) Color(0xE61C202E) else Color(0xE61E293B),
+        border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.14f)),
+        shadowElevation = 8.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .clickable(onClick = onOpenKaraoke)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (isReady) {
+                Icon(
+                    imageVector = Icons.Rounded.Mic,
+                    contentDescription = null,
+                    tint = Color(0xFF38BDF8),
+                    modifier = Modifier.size(18.dp),
+                )
+            } else {
+                CircularProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = if (hasError) Color(0xFFFB7185) else Color(0xFF38BDF8),
+                    trackColor = Color.White.copy(alpha = 0.16f),
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = when {
+                    isReady -> "《${job.track.title}》伴奏已就绪 · 去K歌"
+                    hasError -> "《${job.track.title}》K 歌伴奏准备失败"
+                    else -> "《${job.track.title}》K 歌伴奏 ${(progress * 100f).roundToInt()}%"
+                },
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = Color(0xFFF8FAFC),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = if (isReady || hasError) "关闭" else "取消",
+                    tint = Color(0xFFCBD5E1),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
     }
 }

@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.MyLocation
@@ -719,7 +720,8 @@ fun TrackActionSheet(
     onAddToPlaylist: () -> Unit,
     onDownload: () -> Unit,
     onRemoveFromPlaylist: (() -> Unit)? = null,
-    onMoveWithinPlaylist: ((Int) -> Unit)? = null
+    onMoveWithinPlaylist: ((Int) -> Unit)? = null,
+    onPrepareKaraoke: (() -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
     ModalBottomSheet(
@@ -774,6 +776,11 @@ fun TrackActionSheet(
             }
             SheetActionRow(Icons.AutoMirrored.Rounded.PlaylistAdd, "添加到歌单") {
                 onDismiss(); onAddToPlaylist()
+            }
+            if (onPrepareKaraoke != null) {
+                SheetActionRow(Icons.Rounded.Mic, "提前准备 K 歌伴奏") {
+                    onPrepareKaraoke(); onDismiss()
+                }
             }
             if (!track.isLocal) {
                 SheetActionRow(Icons.Rounded.Download, "离线下载") {

@@ -104,6 +104,8 @@ import com.lxpure.music.core.karaoke.AndroidKaraokeSession
 import com.lxpure.music.core.karaoke.AndroidLatencyDetector
 import com.lxpure.music.core.karaoke.KaraokeLocalStore
 import com.lxpure.music.core.karaoke.KaraokeMixSettings
+import com.lxpure.music.core.karaoke.KaraokePrepJobState
+import com.lxpure.music.core.karaoke.KaraokePrepManager
 import com.lxpure.music.core.karaoke.KaraokeRecord
 import com.lxpure.music.core.karaoke.KaraokeScoreSummary
 import com.lxpure.music.core.karaoke.KaraokeScorer
@@ -179,6 +181,7 @@ fun MobileKaraokeScreen(
     resolveLyrics: (suspend () -> ParsedLyrics)? = null,
     onShareAudioFile: (File) -> Unit,
     onClose: () -> Unit,
+    prepManager: KaraokePrepManager? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -201,11 +204,22 @@ fun MobileKaraokeScreen(
 
     // Preload & device state
     var prepareAttempt by remember { mutableIntStateOf(0) }
-    var prepareProgress by remember { mutableFloatStateOf(0.05f) }
-    var prepareStep by remember { mutableStateOf("正在初始化 K 歌环境…") }
-    var prepareError by remember { mutableStateOf<String?>(null) }
-    var fallbackNotice by remember { mutableStateOf<String?>(null) }
-    var preparedAssets by remember { mutableStateOf<PreparedKaraokeAssets?>(null) }
+    val initialPrepJob = remember(stemKey) {
+        prepManager?.activeJob?.value?.takeIf { it.stemKey == stemKey && it.error == null }
+    }
+    var prepareProgress by remember { mutableFloatStateOf(initialPrepJob?.progress?.coerceIn(0f, 1f) ?: 0.05f) }
+    var prepareStep by remember { mutableStateOf(initialPrepJob?.step ?: "正在初始化 K 歌环境…") }
+    var prepareError by remember { mutableStateOf<String?>(initialPrepJob?.error) }
+    var fallbackNotice by remember {
+        mutableStateOf<String?>(
+            if (initialPrepJob?.isLocalFallback == true) {
+                "云端 AI 服务暂不可用，已无缝切换至本地消音伴奏"
+            } else {
+                null
+            }
+        )
+    }
+    var preparedAssets by remember { mutableStateOf(initialPrepJob?.let { preparedAssetsFromJob(it) }) }
     var activeDevice by remember {
         mutableStateOf(AndroidLatencyDetector.detectActiveOutputDevice(audioManager))
     }
@@ -290,6 +304,19 @@ fun MobileKaraokeScreen(
             runCatching { file.delete() }
         }
         tempRecFile = null
+    }
+
+    fun applyPrepJob(job: KaraokePrepJobState?) {
+        if (job == null || job.stemKey != stemKey) return
+        prepareProgress = job.progress.coerceIn(0f, 1f)
+        prepareStep = job.step
+        prepareError = job.error
+        fallbackNotice = if (job.isLocalFallback) {
+            "云端 AI 服务暂不可用，已无缝切换至本地消音伴奏"
+        } else {
+            null
+        }
+        preparedAssets = preparedAssetsFromJob(job)
     }
 
     fun enterReviewStage(scorer: KaraokeScorer?, fallbackDurationMs: Long) {
@@ -483,11 +510,17 @@ fun MobileKaraokeScreen(
 
     // Stage 1: Full preloading + device latency detection + history & server sync.
     LaunchedEffect(track.id, prepareAttempt) {
-        preparedAssets = null
-        prepareError = null
-        fallbackNotice = null
-        prepareProgress = 0.06f
-        prepareStep = "正在检测音频输出设备与延迟…"
+        val reusableJob = prepManager?.activeJob?.value
+            ?.takeIf { it.stemKey == stemKey && it.error == null }
+        if (reusableJob != null) {
+            applyPrepJob(reusableJob)
+        } else {
+            preparedAssets = null
+            prepareError = null
+            fallbackNotice = null
+            prepareProgress = 0.06f
+            prepareStep = "正在检测音频输出设备与延迟…"
+        }
 
         val lyricsResolver = resolveLyrics
         if (resolvedLyrics.isEmpty && lyricsResolver != null) {
@@ -550,6 +583,14 @@ fun MobileKaraokeScreen(
                     }
                 }
             }
+        }
+
+        if (prepManager != null) {
+            prepManager.startOrReuse(track, resolveAudioFile)
+            launch {
+                prepManager.activeJob.collect { job -> applyPrepJob(job) }
+            }
+            return@LaunchedEffect
         }
 
         try {
@@ -623,10 +664,9 @@ fun MobileKaraokeScreen(
                                 if (pollCount++ > 200) {
                                     throw IllegalStateException("云端 AI 分离超时")
                                 }
-                                val pct = (job.progress.coerceIn(0f, 1f) * 100f).roundToInt()
                                 withContext(Dispatchers.Main) {
                                     prepareProgress = 0.34f + job.progress.coerceIn(0f, 1f) * 0.36f
-                                    prepareStep = "云端 AI 正在分离人声与伴奏 ($pct%)…"
+                                    prepareStep = "AI 人声分离中…"
                                 }
                                 delay(1500L)
                                 if (job.jobId.isNotBlank()) {
@@ -961,6 +1001,8 @@ fun MobileKaraokeScreen(
                         records = records,
                         playingRecordId = playingRecordId,
                         onRetryPrepare = { prepareAttempt++ },
+                        canBackgroundPrepare = prepManager != null && preparedAssets == null && prepareError == null,
+                        onBackgroundPrepare = { onClose() },
                         onStartSinging = { ensureMicPermissionThen(MicPendingAction.START_SINGING) },
                         onCalibrate = { ensureMicPermissionThen(MicPendingAction.CALIBRATE) },
                         onTogglePlayRecord = { record ->
@@ -1234,6 +1276,8 @@ private fun PrepareStageContent(
     records: List<KaraokeRecord>,
     playingRecordId: String?,
     onRetryPrepare: () -> Unit,
+    canBackgroundPrepare: Boolean,
+    onBackgroundPrepare: () -> Unit,
     onStartSinging: () -> Unit,
     onCalibrate: () -> Unit,
     onTogglePlayRecord: (KaraokeRecord) -> Unit,
@@ -1304,11 +1348,26 @@ private fun PrepareStageContent(
 
             Spacer(Modifier.height(8.dp))
 
-            Text(
-                text = prepareError ?: prepareStep,
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (prepareError != null) CoralAccent else Color.White.copy(alpha = 0.80f),
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = prepareError ?: prepareStep,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (prepareError != null) CoralAccent else Color.White.copy(alpha = 0.80f),
+                    modifier = Modifier.weight(1f),
+                )
+                if (prepareError == null) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "${(prepareProgress.coerceIn(0f, 1f) * 100f).roundToInt()}%",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = CyanAccent,
+                    )
+                }
+            }
 
             fallbackNotice?.let { notice ->
                 Spacer(Modifier.height(4.dp))
@@ -1389,6 +1448,20 @@ private fun PrepareStageContent(
                             color = if (isReady) Color(0xFF04141F) else Color.White.copy(alpha = 0.45f),
                         )
                     }
+                }
+            }
+
+            if (canBackgroundPrepare) {
+                Spacer(Modifier.height(8.dp))
+                TextButton(
+                    onClick = onBackgroundPrepare,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "后台准备（边听边等）",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color.White.copy(alpha = 0.82f),
+                    )
                 }
             }
         }
@@ -2515,6 +2588,21 @@ private fun formatOffsetSeconds(offsetMs: Long): String {
 private fun formatRecordDate(timestampMs: Long): String {
     if (timestampMs <= 0L) return ""
     return SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(timestampMs))
+}
+
+private fun preparedAssetsFromJob(job: KaraokePrepJobState): PreparedKaraokeAssets? {
+    if (!job.isReady) return null
+    val acc = job.accPcmFile ?: return null
+    val voc = job.vocPcmFile ?: return null
+    val pitch = job.pitchTrack ?: return null
+    val marker = acc.parentFile?.let { File(it, "source.txt") }
+    val isCloud = runCatching { marker?.readText(Charsets.UTF_8)?.trim() }.getOrNull() == "cloud"
+    return PreparedKaraokeAssets(
+        accFile = acc,
+        vocFile = voc,
+        pitchTrack = pitch,
+        stemSource = if (isCloud) StemSource.CLOUD else StemSource.LOCAL,
+    )
 }
 
 private fun replaceFileAtomically(source: File, target: File) {
