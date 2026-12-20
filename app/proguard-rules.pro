@@ -17,3 +17,4 @@
 -keepclassmembers class com.lxpure.music.core.karaoke.** { *** Companion; }
 -keepclasseswithmembers class com.lxpure.music.core.karaoke.** { kotlinx.serialization.KSerializer serializer(...); }
 -keep class com.lxpure.music.core.karaoke.FlexibleBooleanSerializer { *; }
+-keep class ai.onnxruntime.** { *; }

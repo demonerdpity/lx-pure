@@ -248,6 +248,8 @@ internal fun segmentPitchFramesToBars(
     rawMidis: List<Float?>,
     rawRms: List<Float>,
     hopMs: Int = 20,
+    medianRadius: Int = 3,
+    minBarMs: Long = 140L,
 ): List<PitchBar> {
     if (rawMidis.isEmpty()) return emptyList()
 
@@ -278,7 +280,7 @@ internal fun segmentPitchFramesToBars(
     val smoothed = ArrayList<Float?>(corrected.size)
     for (i in corrected.indices) {
         val window = ArrayList<Float>(7)
-        for (offset in -3..3) {
+        for (offset in -medianRadius..medianRadius) {
             corrected.getOrNull(i + offset)?.let { window += it }
         }
         if (window.size >= 4) {
@@ -361,7 +363,7 @@ internal fun segmentPitchFramesToBars(
     return merged.mapNotNull { segment ->
         val startMs = segment[1].toLong() * hopMs
         val endMs = segment[2].toLong() * hopMs
-        if (endMs - startMs < 140L) null else PitchBar(startMs = startMs, endMs = endMs, midi = segment[0].toFloat())
+        if (endMs - startMs < minBarMs) null else PitchBar(startMs = startMs, endMs = endMs, midi = segment[0].toFloat())
     }
 }
 

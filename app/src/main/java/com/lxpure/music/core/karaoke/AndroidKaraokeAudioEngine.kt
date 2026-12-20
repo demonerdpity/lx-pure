@@ -170,7 +170,9 @@ fun decodeAudioToStereoF32Pcm(
     inputFile: File,
     outPcmFile: File,
     targetSr: Int = 44100,
+    checkActive: () -> Unit = {},
 ) {
+    checkActive()
     require(inputFile.isFile) { "输入音频不存在：$inputFile" }
     outPcmFile.absoluteFile.parentFile?.mkdirs()
     val extractor = MediaExtractor()
@@ -223,6 +225,8 @@ fun decodeAudioToStereoF32Pcm(
             }
 
             while (!outputDone) {
+                // Keep cancellation responsive even while the codec has no output.
+                checkActive()
                 if (!inputDone) {
                     val inIdx = activeCodec.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {

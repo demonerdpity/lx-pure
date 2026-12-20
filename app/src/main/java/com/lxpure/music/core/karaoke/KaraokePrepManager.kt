@@ -67,6 +67,18 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
     val queueStatuses: StateFlow<Map<String, KaraokeQueueProgress>> = _queueStatuses.asStateFlow()
     private val pendingQueue = ConcurrentLinkedQueue<QueuedPrep>()
     private val prepareMutex = Mutex()
+    private val openStems = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    internal fun keepOpen(stemKey: String) { openStems.add(stemKey) }
+    internal fun releaseOpen(stemKey: String) { openStems.remove(stemKey) }
+
+    private fun pruneAfterSave(cache: File) {
+        // A queued job can replace the banner while the singer still needs
+        // the previous files for review/export.
+        if (karaokeStore.pruneStemsCache(MAX_STEM_CACHE_BYTES, openStems + cache.name) > 0) {
+            refreshPlaylistStatuses(_playlistItems.value, karaokeStore.loadConfig())
+        }
+    }
     private var queueWorkerJob: Job? = null
     private var currentQueueItemJob: Job? = null
     private var currentQueueSongKey: String? = null
@@ -80,20 +92,25 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         forceRegenerate: Boolean = false,
         resolveAudio: suspend () -> File?,
     ) {
-        if (!karaokeStore.loadConfig().isConfigured) {
+        if (!karaokeStore.loadConfig().canPrepare) {
             _activeJob.value = null
             return
         }
         val songKey = karaokeSongKey(track.title, track.artist)
         val stemKey = karaokeStemKey(songKey, track.durationMs)
+        val previous = _activeJob.value
+        if (previous != null && previous.songKey != songKey && runningJob?.isActive == true &&
+            _queueStatuses.value[previous.songKey]?.status == KaraokeQueueItemStatus.PREPARING
+        ) {
+            _queueStatuses.update { it + (previous.songKey to KaraokeQueueProgress(KaraokeQueueItemStatus.PENDING)) }
+        }
         if (forceRegenerate) {
             runningJob?.cancel()
             runningJob = null
-            karaokeStore.deleteStemCache(stemKey)
         } else {
             val current = _activeJob.value
-            val hasLocalAssets = current?.accPcmFile != null &&
-                current.vocPcmFile != null &&
+            val hasLocalAssets = current?.accPcmFile?.isFile == true &&
+                current.vocPcmFile?.isFile == true &&
                 current.pitchTrack != null
             if (current != null && current.stemKey == stemKey && current.error == null &&
                 ((current.isReady && hasLocalAssets) || runningJob?.isActive == true)
@@ -106,7 +123,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         while (queueIterator.hasNext()) {
             if (queueIterator.next().songKey == songKey) queueIterator.remove()
         }
-        if (_queueStatuses.value[songKey]?.status == KaraokeQueueItemStatus.PREPARING) {
+        if (currentQueueSongKey == songKey) {
             currentQueueItemJob?.cancel()
             currentQueueItemJob = null
         }
@@ -144,6 +161,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                 }
             }
             fun update(progress: Float, step: String) {
+                if (token != generation) return
                 val clamped = progress.coerceIn(0f, 1f)
                 publish { it.copy(progress = clamped, step = step) }
                 if (_queueStatuses.value[songKey]?.status == KaraokeQueueItemStatus.PREPARING) {
@@ -176,7 +194,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                 }
                 publish { state ->
                     state.copy(
-                        step = if (result.isCloud) "云端 AI 伴奏与音高线已全部就绪" else "本地消音伴奏与音高线已全部就绪",
+                        step = if (result.isCloud) "云端 AI 伴奏与音高线已全部就绪" else "本机 AI 伴奏与音高线已全部就绪",
                         progress = 1f,
                         isReady = true,
                         isLocalFallback = result.isLocalFallback,
@@ -207,16 +225,16 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                     }
                 }
             } catch (cancel: CancellationException) {
-                if (_playlistItems.value.any { it.songKey == songKey } &&
+                if (token == generation && _playlistItems.value.any { it.songKey == songKey } &&
                     _queueStatuses.value[songKey]?.status == KaraokeQueueItemStatus.PREPARING
                 ) {
                     _queueStatuses.update {
                         it + (songKey to KaraokeQueueProgress(KaraokeQueueItemStatus.PENDING))
                     }
-                    enqueueForPrep(songKey) { resolveAudio() }
                 }
                 throw cancel
             } catch (t: Throwable) {
+                currentCoroutineContext().ensureActive()
                 val message = t.message?.ifBlank { null } ?: "准备 K 歌伴奏失败"
                 publish { state ->
                     state.copy(
@@ -238,6 +256,11 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
     @Synchronized
     fun cancel() {
         generation++
+        val key = _activeJob.value?.songKey
+        if (key != null && key == currentQueueSongKey) currentQueueItemJob?.cancel()
+        if (key != null && _queueStatuses.value[key]?.status == KaraokeQueueItemStatus.PREPARING) {
+            _queueStatuses.update { it + (key to KaraokeQueueProgress(KaraokeQueueItemStatus.PENDING)) }
+        }
         runningJob?.cancel()
         runningJob = null
         _activeJob.value = null
@@ -261,8 +284,8 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
             }
             val config = karaokeStore.loadConfig()
             refreshPlaylistStatuses(_playlistItems.value, config)
-            if (!config.isConfigured) return@launch
-            val remoteItems = runCatching { serverClient.pullPlaylist(config, 0L).getOrThrow() }
+            if (!config.canPrepare) return@launch
+            val remoteItems = if (!config.isConfigured) null else runCatching { serverClient.pullPlaylist(config, 0L).getOrThrow() }
                 .getOrNull()
                 ?.second
             if (remoteItems != null) {
@@ -272,6 +295,8 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                 _playlistItems.value = merged
                 refreshPlaylistStatuses(merged, config)
             }
+            // Local inference is opt-in per song or explicit queue retry, never on cold start.
+            if (config.aiMode != AiMode.SERVER) return@launch
             for (item in _playlistItems.value) {
                 val status = _queueStatuses.value[item.songKey]?.status
                 if (status == null ||
@@ -286,7 +311,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
 
     /** Adds a track to the local/server playlist and enqueues background FIFO preparation. */
     fun addToKaraokePlaylist(track: Track, resolveAudio: suspend (Track) -> File?) {
-        if (!karaokeStore.loadConfig().isConfigured) return
+        if (!karaokeStore.loadConfig().canPrepare) return
         val songKey = karaokeSongKey(track.title, track.artist)
         val stemKey = karaokeStemKey(songKey, track.durationMs)
         val now = System.currentTimeMillis()
@@ -350,7 +375,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
 
     /** Re-scans cache/cloud readiness and re-enqueues every unready song in the playlist. */
     fun retryUnreadyInPlaylist(resolveAudio: suspend (Track) -> File?) {
-        if (!karaokeStore.loadConfig().isConfigured) return
+        if (!karaokeStore.loadConfig().canPrepare) return
         scope.launch {
             val config = karaokeStore.loadConfig()
             if (config.isConfigured) {
@@ -379,7 +404,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                         progress = 1f,
                         detail = "本机已就绪",
                     )
-                    item.stemReady && config.isConfigured -> statuses[item.songKey] = KaraokeQueueProgress(
+                    item.stemReady && config.useCloudStems -> statuses[item.songKey] = KaraokeQueueProgress(
                         status = KaraokeQueueItemStatus.READY_CLOUD,
                         progress = 1f,
                         detail = "云端已就绪",
@@ -435,14 +460,14 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                     progress = 1f,
                     detail = "本机已就绪",
                 )
-                item.stemReady && config.isConfigured -> updated[item.songKey] = KaraokeQueueProgress(
+                item.stemReady && config.useCloudStems -> updated[item.songKey] = KaraokeQueueProgress(
                     status = KaraokeQueueItemStatus.READY_CLOUD,
                     progress = 1f,
                     detail = "云端已就绪",
                 )
-                existingStatus == KaraokeQueueItemStatus.READY_CLOUD && !config.isConfigured ->
+                existingStatus == KaraokeQueueItemStatus.READY_CLOUD && !config.useCloudStems ->
                     updated.remove(item.songKey)
-                existingStatus == null ||
+                existingStatus == null || existingStatus == KaraokeQueueItemStatus.READY_LOCAL ||
                     existingStatus == KaraokeQueueItemStatus.FAILED ->
                     updated[item.songKey] = KaraokeQueueProgress(KaraokeQueueItemStatus.PENDING)
             }
@@ -451,18 +476,13 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
     }
 
     private fun isAiStemCacheDir(cacheDir: File): Boolean =
-        runCatching { File(cacheDir, "source.txt").readText(Charsets.UTF_8).trim() }.getOrNull() == "cloud"
+        runCatching { File(cacheDir, "source.txt").readText(Charsets.UTF_8).trim() }.getOrNull() in setOf("cloud", "device_ai")
 
     private fun hasLocalStemCache(stemKey: String): Boolean {
         if (stemKey.isBlank()) return false
         val cacheDir = karaokeStore.stemsCacheDir(stemKey)
         val accFile = File(cacheDir, "acc.f32")
-        if (!isAiStemCacheDir(cacheDir)) {
-            if (accFile.exists()) {
-                karaokeStore.deleteStemCache(stemKey)
-            }
-            return false
-        }
+        if (!isAiStemCacheDir(cacheDir)) return false
         val vocFile = File(cacheDir, "voc.f32")
         val pitchFile = File(cacheDir, "pitch.json")
         return accFile.isFile && accFile.length() > 0L &&
@@ -470,7 +490,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
             pitchFile.isFile && pitchFile.length() > 0L
     }
 
-    /** Returns true when a complete cloud AI stem cache exists locally for [stemKey]. */
+    /** Returns true when a complete AI stem cache exists locally for [stemKey]. */
     fun hasValidLocalAiCache(stemKey: String): Boolean = hasLocalStemCache(stemKey)
 
     @Synchronized
@@ -552,7 +572,9 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
             pitchTrack = null,
         )
 
+        val queueContext = currentCoroutineContext()
         fun publish(progress: Float, detail: String) {
+            queueContext.ensureActive()
             val clamped = progress.coerceIn(0f, 1f)
             if (_playlistItems.value.any { it.songKey == songKey }) {
                 _queueStatuses.update { current ->
@@ -607,7 +629,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                 null
             }
             if (cachedPitch != null) {
-                val effectivePitch = if (cachedPitch.version < 3) {
+                val effectivePitch = if (cachedPitch.version < 4) {
                     upgradeLegacyPitchTrack(karaokeStore.loadConfig(), stemKey, pitchFile, cachedPitch)
                 } else {
                     cachedPitch
@@ -619,8 +641,19 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
 
             // 2) Cloud-ready / cloud prepare (metadata only; stems download on demand when singing)
             val config = karaokeStore.loadConfig()
-            if (!config.isConfigured) {
+            if (!config.canPrepare) {
                 throw IllegalStateException("请先在「设置 → K 歌服务」配置服务端地址与访问令牌")
+            }
+            if (config.aiMode != AiMode.SERVER) {
+                if (cloudHit(config, stemKey)) {
+                    finishQueueItemCloud(item, track, currentJob)
+                    return
+                }
+                publish(0.18f, "正在获取歌曲音频…")
+                val song = entry.resolveAudio(track)?.takeIf { it.isFile } ?: error("请先缓冲或下载歌曲后重试")
+                val local = prepareDevice(song, cacheDir, ::publish)
+                finishQueueItemLocal(item, track, currentJob, accFile, vocFile, local.pitchTrack)
+                return
             }
             val cloudResult = runCatching {
                 publish(0.06f, "正在查询云端 AI 伴奏…")
@@ -634,6 +667,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                     currentCoroutineContext().ensureActive()
                     publish(0.18f, "正在上传音频至云端 AI 分离人声…")
                     val durationSec = (track.durationMs / 1000L).toInt().coerceAtLeast(1)
+                    check(karaokeStore.loadConfig() == config) { "解析设置已变更，请重试" }
                     var job = serverClient.prepareStem(
                         config = config,
                         stemKey = stemKey,
@@ -686,6 +720,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
             if (_playlistItems.value.any { it.songKey == songKey }) {
                 val message = t.message?.ifBlank { null } ?: "准备 K 歌伴奏失败"
                 _queueStatuses.update {
@@ -714,7 +749,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         }
         val readyJob = baseJob.copy(
             track = track,
-            step = "本地消音伴奏与音高线已就绪",
+            step = "本机 AI 伴奏与音高线已就绪",
             progress = 1f,
             isReady = true,
             isLocalFallback = isLocalFallback,
@@ -749,6 +784,21 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         publishQueueJobIfIdle(readyJob)
     }
 
+    private suspend fun cloudHit(config: KaraokeServerConfig, stemKey: String): Boolean {
+        if (!config.useCloudStems) return false
+        val hit = serverClient.checkStem(config, stemKey).getOrNull()?.ready == true
+        currentCoroutineContext().ensureActive()
+        return hit
+    }
+
+    private suspend fun prepareDevice(song: File, cache: File, update: (Float, String) -> Unit): PreparedStemsResult {
+        currentCoroutineContext().ensureActive()
+        val track = karaokeStore.localAi().prepare(song, cache, update)
+        cache.setLastModified(System.currentTimeMillis())
+        pruneAfterSave(cache)
+        return PreparedStemsResult(File(cache, "acc.f32"), File(cache, "voc.f32"), track, false, false)
+    }
+
     private suspend fun prepare(
         track: Track,
         songKey: String,
@@ -778,13 +828,13 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                     json.decodeFromString<PitchTrack>(pitchFile.readText(Charsets.UTF_8))
                 }.getOrNull()
                 if (cachedPitch != null) {
-                    val effectivePitch = if (cachedPitch.version < 3) {
+                    val effectivePitch = if (cachedPitch.version < 4) {
                         upgradeLegacyPitchTrack(config, stemKey, pitchFile, cachedPitch)
                     } else {
                         cachedPitch
                     }
                     cacheDir.setLastModified(System.currentTimeMillis())
-                    return PreparedStemsResult(accFile, vocFile, effectivePitch, isCloud = true, isLocalFallback = false)
+                    return PreparedStemsResult(accFile, vocFile, effectivePitch, sourceMarker.readText().trim() == "cloud", false)
                 }
             }
         }
@@ -802,16 +852,21 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
             return file
         }
 
-        if (!config.isConfigured) {
+        if (!config.canPrepare) {
             throw IllegalStateException("请先在「设置 → K 歌服务」配置服务端地址与访问令牌")
+        }
+        val smart = config.aiMode == AiMode.AUTO
+        if (config.aiMode == AiMode.DEVICE || (smart && (forceRegenerate || !cloudHit(config, stemKey)))) {
+            return prepareDevice(requireAudioFile(), cacheDir, update)
         }
         val cloudResult = runCatching {
             update(0.14f, if (forceRegenerate) "正在重新生成云端 AI 伴奏…" else "正在查询云端 AI 伴奏…")
-            val needsPrepare = forceRegenerate || !serverClient.checkStem(config, stemKey).getOrThrow().ready
+            val needsPrepare = !smart && (forceRegenerate || !serverClient.checkStem(config, stemKey).getOrThrow().ready)
             if (needsPrepare) {
                 val audioFile = requireAudioFile()
                 update(0.24f, "正在上传音频至云端 AI 分离人声…")
                 val durationSec = (track.durationMs / 1000L).toInt().coerceAtLeast(1)
+                check(karaokeStore.loadConfig() == config) { "解析设置已变更，请重试" }
                 var job = serverClient.prepareStem(
                     config = config,
                     stemKey = stemKey,
@@ -881,7 +936,7 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
                 replaceFileAtomically(pitchTmp, pitchFile)
                 sourceMarker.writeText("cloud", Charsets.UTF_8)
                 cacheDir.setLastModified(System.currentTimeMillis())
-                karaokeStore.pruneStemsCache(MAX_STEM_CACHE_BYTES, setOf(cacheDir.name))
+                pruneAfterSave(cacheDir)
                 PreparedStemsResult(accFile, vocFile, parsedPitch, isCloud = true, isLocalFallback = false)
             } finally {
                 runCatching { accM4a.delete() }
@@ -898,11 +953,12 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         }
         val cloudError = cloudResult.exceptionOrNull()
         if (cloudError is CancellationException) throw cloudError
+        if (smart) return prepareDevice(requireAudioFile(), cacheDir, update)
         throw cloudError ?: IllegalStateException("云端 AI 分离失败")
     }
 
     /**
-     * Upgrades a cached older pitch track: re-downloads a fresh v3 pitch.json when
+     * Upgrades a cached older pitch track: re-downloads a fresh v4 pitch.json when
      * the server is configured, falling back to the cached track (or smoothing legacy v1 bars).
      */
     private fun upgradeLegacyPitchTrack(
@@ -912,11 +968,11 @@ class KaraokePrepManager(private val karaokeStore: KaraokeLocalStore) {
         cachedPitch: PitchTrack,
     ): PitchTrack {
         val pitchTmp = File(pitchFile.parentFile, "pitch.json.tmp")
-        if (config.isConfigured) {
+        if (config.useCloudStems) {
             val downloaded = runCatching {
                 serverClient.downloadStemAsset(config, stemKey, "pitch.json", pitchTmp).getOrThrow()
                 val parsed = json.decodeFromString<PitchTrack>(pitchTmp.readText(Charsets.UTF_8))
-                if (parsed.version >= 3) {
+                if (parsed.version >= 4) {
                     replaceFileAtomically(pitchTmp, pitchFile)
                     parsed
                 } else {

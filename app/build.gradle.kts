@@ -32,13 +32,14 @@ val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank() &&
 android {
     namespace = "com.lxpure.music"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "io.github.demonerdpity.lxpure.sync"
         minSdk = 26
         targetSdk = 35
-        versionCode = 33
-        versionName = "1.2.5"
+        versionCode = 34
+        versionName = "1.2.6"
         buildConfigField("boolean", "LX_SYNC_ALLOW_LOOPBACK", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -104,6 +105,7 @@ android {
 }
 
 dependencies {
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
     implementation(composeBom)
     androidTestImplementation(composeBom)

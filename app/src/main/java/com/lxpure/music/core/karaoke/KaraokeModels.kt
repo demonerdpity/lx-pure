@@ -15,11 +15,17 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
 
+enum class AiMode(val label: String) { AUTO("智能"), DEVICE("手机"), SERVER("服务器") }
+
 @Serializable
 data class KaraokeServerConfig(
     val serverUrl: String = "",
     val apiToken: String = "",
+    val aiMode: AiMode = AiMode.SERVER,
 ) {
+    val canPrepare: Boolean get() = aiMode != AiMode.SERVER || isConfigured
+    val useCloudStems: Boolean get() = aiMode != AiMode.DEVICE && isConfigured
+
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank() && apiToken.isNotBlank()
 }

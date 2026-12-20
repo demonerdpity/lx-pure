@@ -260,7 +260,7 @@ private fun LxPureRoot(container: AppContainer) {
     }
 
     fun requireKaraokeConfigured(): Boolean {
-        if (container.karaokeStore.loadConfig().isConfigured) return true
+        if (container.karaokeStore.loadConfig().canPrepare) return true
         showKaraokeConfigRequiredDialog = true
         return false
     }
@@ -1532,7 +1532,7 @@ private fun LxPureRoot(container: AppContainer) {
                 onDismissRequest = { showKaraokeConfigRequiredDialog = false },
                 title = { Text("尚未配置 K 歌服务") },
                 text = {
-                    Text("请先在「设置 → K 歌服务」填写服务地址与访问令牌，配置完成后即可使用 AI 人声分离与 K 歌功能。")
+                    Text("请在「设置 → K 歌服务」选择手机或智能解析，也可以配置服务器地址与访问令牌。")
                 },
                 confirmButton = {
                     TextButton(onClick = {

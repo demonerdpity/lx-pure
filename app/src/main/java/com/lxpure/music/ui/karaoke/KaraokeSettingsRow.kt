@@ -43,6 +43,8 @@ import androidx.compose.ui.unit.dp
 import com.lxpure.music.core.karaoke.KaraokeLocalStore
 import com.lxpure.music.core.karaoke.KaraokeServerClient
 import com.lxpure.music.core.karaoke.KaraokeServerConfig
+import com.lxpure.music.core.karaoke.AiMode
+import androidx.compose.material3.FilterChip
 import com.lxpure.music.ui.theme.LocalLxColors
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
@@ -59,10 +61,12 @@ fun KaraokeSettingsRow(karaokeStore: KaraokeLocalStore) {
     var savedConfig by remember(karaokeStore) { mutableStateOf(karaokeStore.loadConfig()) }
     var dialogOpen by remember { mutableStateOf(false) }
 
-    val subtitle = if (savedConfig.isConfigured) {
+    val subtitle = if (savedConfig.aiMode != AiMode.SERVER) {
+        "${savedConfig.aiMode.label}解析 · 本机 AI 可用"
+    } else if (savedConfig.isConfigured) {
         "已配置 · ${extractHost(savedConfig.serverUrl)}"
     } else {
-        "未配置（当前使用本地离线消音模式）"
+        "选择手机解析，或配置服务器"
     }
 
     Row(
@@ -80,7 +84,7 @@ fun KaraokeSettingsRow(karaokeStore: KaraokeLocalStore) {
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             Text(
-                text = "K 歌云端服务（可选）",
+                text = "K 歌服务与 AI 解析",
                 style = MaterialTheme.typography.titleMedium,
                 color = lxColors.textPrimary,
             )
@@ -101,6 +105,7 @@ fun KaraokeSettingsRow(karaokeStore: KaraokeLocalStore) {
     if (!dialogOpen) return
 
     var serverUrl by remember(dialogOpen) { mutableStateOf(savedConfig.serverUrl) }
+    var mode by remember(dialogOpen) { mutableStateOf(savedConfig.aiMode) }
     var apiToken by remember(dialogOpen) { mutableStateOf(savedConfig.apiToken) }
     var showToken by remember(dialogOpen) { mutableStateOf(false) }
     var testing by remember(dialogOpen) { mutableStateOf(false) }
@@ -109,14 +114,23 @@ fun KaraokeSettingsRow(karaokeStore: KaraokeLocalStore) {
 
     AlertDialog(
         onDismissRequest = { if (!testing) dialogOpen = false },
-        title = { Text("K 歌云端服务") },
+        title = { Text("K 歌服务与 AI 解析") },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AiMode.entries.forEach { choice ->
+                        FilterChip(selected = mode == choice, onClick = { mode = choice }, label = { Text(choice.label) })
+                    }
+                }
                 Text(
-                    text = "配置自建 K 歌后端后，可使用云端 AI 人声分离伴奏并跨端同步成绩与设备延迟；未配置或网络不可用时自动使用本地离线消音模式。",
+                    text = when (mode) {
+                        AiMode.SERVER -> "将歌曲上传到自建服务器，生成伴奏和音高。需要填写下方配置。"
+                        AiMode.AUTO -> "先用缓存和云端已有伴奏，否则由手机解析，不上传原曲。首次手机解析下载约 64 MB 模型。"
+                        AiMode.DEVICE -> "手机提前分离伴奏并提取音高，不上传原曲。首次下载约 64 MB 模型，建议使用 Wi-Fi。单曲最长 10 分钟。"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = lxColors.textSecondary,
                 )
@@ -256,7 +270,7 @@ fun KaraokeSettingsRow(karaokeStore: KaraokeLocalStore) {
                 ) {
                     TextButton(
                         onClick = {
-                            val cleared = KaraokeServerConfig()
+                            val cleared = KaraokeServerConfig(aiMode = mode)
                             karaokeStore.saveConfig(cleared)
                             savedConfig = cleared
                             serverUrl = ""
@@ -276,6 +290,7 @@ fun KaraokeSettingsRow(karaokeStore: KaraokeLocalStore) {
             Button(
                 onClick = {
                     val updated = KaraokeServerConfig(
+                        aiMode = mode,
                         serverUrl = serverUrl.trim(),
                         apiToken = apiToken.trim(),
                     )

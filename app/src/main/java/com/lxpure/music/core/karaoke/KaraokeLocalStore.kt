@@ -8,7 +8,12 @@ import kotlinx.serialization.json.Json
 
 /** Persists karaoke server config, local record history, latency profiles and stem caches. */
 class KaraokeLocalStore(private val rootDir: File) {
-    constructor(context: Context) : this(File(context.filesDir, "karaoke"))
+    private var appContext: Context? = null
+    constructor(context: Context) : this(File(context.filesDir, "karaoke")) {
+        appContext = context.applicationContext
+    }
+
+    internal fun localAi() = KaraokeLocalAi(checkNotNull(appContext), File(rootDir, "models"))
 
     private val json = Json {
         prettyPrint = true
@@ -169,7 +174,7 @@ class KaraokeLocalStore(private val rootDir: File) {
         deleteRecursively(File(File(rootDir, "stems"), sanitizeKey(stemKey)))
     }
 
-    /** Deletes every cached stem directory that was not produced by cloud AI separation. */
+    /** Retain both cloud and on-device AI stems. */
     fun purgeNonAiStemCaches(): Int {
         val stemsRoot = File(rootDir, "stems")
         if (!stemsRoot.isDirectory) return 0
@@ -178,7 +183,7 @@ class KaraokeLocalStore(private val rootDir: File) {
             ?.filter { it.isDirectory }
             ?.forEach { dir ->
                 val source = runCatching { File(dir, "source.txt").readText(Charsets.UTF_8).trim() }.getOrNull()
-                if (source != "cloud") {
+                if (source != "cloud" && source != "device_ai") {
                     deleteRecursively(dir)
                     purged++
                 }

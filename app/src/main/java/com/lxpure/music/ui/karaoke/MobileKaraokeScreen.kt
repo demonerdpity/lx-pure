@@ -155,7 +155,7 @@ enum class KaraokeStage { PREPARE, SINGING, REVIEW }
 
 enum class MobileKaraokeMode { LOCAL_FAST, AI_FULL }
 
-private enum class StemSource { CLOUD, LOCAL }
+private enum class StemSource { CLOUD, DEVICE, LOCAL }
 
 private enum class MicPendingAction { START_SINGING, CALIBRATE }
 
@@ -204,6 +204,10 @@ fun MobileKaraokeScreen(
 
     val songKey = remember(track.title, track.artist) { karaokeSongKey(track.title, track.artist) }
     val stemKey = remember(songKey, track.durationMs) { karaokeStemKey(songKey, track.durationMs) }
+    DisposableEffect(prepManager, stemKey) {
+        prepManager?.keepOpen(stemKey)
+        onDispose { prepManager?.releaseOpen(stemKey) }
+    }
 
     var resolvedLyrics by remember(track.id) { mutableStateOf(lyrics) }
     LaunchedEffect(lyrics) {
@@ -223,7 +227,7 @@ fun MobileKaraokeScreen(
     val autoReuseAiOnOpen = initialPrepJob != null || hasInitialAiCache
     var selectedMode by remember(stemKey) {
         mutableStateOf(
-            if (autoReuseAiOnOpen || karaokeStore.loadConfig().isConfigured) {
+            if (autoReuseAiOnOpen || karaokeStore.loadConfig().canPrepare) {
                 MobileKaraokeMode.AI_FULL
             } else {
                 MobileKaraokeMode.LOCAL_FAST
@@ -349,7 +353,7 @@ fun MobileKaraokeScreen(
         prepareError = null
         fallbackNotice = null
         prepareProgress = 0.05f
-        prepareStep = if (force) "正在重新生成云端 AI 伴奏…" else "正在检查本地伴奏缓存…"
+        prepareStep = if (force) "正在重新生成 AI 伴奏…" else "正在检查本地伴奏缓存…"
         if (force) {
             preparedAssets = null
         }
@@ -728,6 +732,10 @@ fun MobileKaraokeScreen(
         }
 
         if (!hasStartedPrep || selectedMode != MobileKaraokeMode.AI_FULL) return@LaunchedEffect
+        if (karaokeStore.loadConfig().aiMode != com.lxpure.music.core.karaoke.AiMode.SERVER) {
+            prepareError = "手机解析服务未就绪，请重新进入 K 歌"
+            return@LaunchedEffect
+        }
 
         try {
             val assets = withContext(Dispatchers.IO) {
@@ -1149,7 +1157,7 @@ fun MobileKaraokeScreen(
                         onStartPrepare = {
                             if (selectedMode == MobileKaraokeMode.LOCAL_FAST) {
                                 startFastPrepare()
-                            } else if (!karaokeStore.loadConfig().isConfigured) {
+                            } else if (!karaokeStore.loadConfig().canPrepare) {
                                 showKaraokeConfigDialog = true
                             } else {
                                 triggerAiPrep(force = false)
@@ -1398,7 +1406,7 @@ fun MobileKaraokeScreen(
             onDismissRequest = { showKaraokeConfigDialog = false },
             title = { Text("尚未配置 K 歌服务") },
             text = {
-                Text("AI 完整 K 歌需要先在设置中配置服务端地址与访问令牌；也可切换「本地极速伴奏」直接演唱。")
+                Text("请在设置中选择手机或智能解析，或填写服务器配置；也可切换「本地极速伴奏」直接演唱。")
             },
             confirmButton = {
                 TextButton(
@@ -1569,7 +1577,7 @@ private fun PrepareStageContent(
             KaraokeModeOptionCard(
                 emoji = "✨",
                 title = "AI 完整 K 歌",
-                subtitle = "云端 AI 分离 · 平稳音高轨 · 实时打分",
+                subtitle = "AI 人声分离 · 平稳音高轨 · 实时打分",
                 selected = selectedMode == MobileKaraokeMode.AI_FULL,
                 accent = CyanAccent,
                 enabled = modeCardsEnabled,
@@ -1592,6 +1600,7 @@ private fun PrepareStageContent(
                 )
                 val badgeText = when {
                     preparedAssets?.stemSource == StemSource.CLOUD -> "云端 AI 伴奏"
+                    preparedAssets?.stemSource == StemSource.DEVICE -> "手机 AI 伴奏"
                     preparedAssets?.stemSource == StemSource.LOCAL -> "本地消音伴奏"
                     isIdle && selectedMode == MobileKaraokeMode.LOCAL_FAST -> "本地极速"
                     isIdle -> "AI 完整"
@@ -1640,7 +1649,7 @@ private fun PrepareStageContent(
                     prepareError != null -> prepareError
                     isIdle && selectedMode == MobileKaraokeMode.LOCAL_FAST ->
                         "本地极速模式：无需配置，几秒生成纯伴奏"
-                    isIdle -> "AI 完整模式：云端分离人声并生成音高打分轨"
+                    isIdle -> "AI 完整模式：分离人声并生成音高打分轨"
                     else -> prepareStep
                 }
                 Text(
@@ -1700,7 +1709,7 @@ private fun PrepareStageContent(
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(if (selectedMode == MobileKaraokeMode.LOCAL_FAST) "重试本地生成" else "重试云端 AI")
+                    Text(if (selectedMode == MobileKaraokeMode.LOCAL_FAST) "重试本地生成" else "重试 AI 分离")
                 }
             } else if (isReady) {
                 Box(
@@ -3091,7 +3100,7 @@ private fun preparedAssetsFromJob(job: KaraokePrepJobState): PreparedKaraokeAsse
         accFile = acc,
         vocFile = voc,
         pitchTrack = pitch,
-        stemSource = if (isCloud) StemSource.CLOUD else StemSource.LOCAL,
+        stemSource = if (isCloud) StemSource.CLOUD else StemSource.DEVICE,
     )
 }
 
