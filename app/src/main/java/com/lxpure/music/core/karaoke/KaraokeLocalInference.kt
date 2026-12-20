@@ -27,12 +27,12 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tanh
 
-private const val MDX_N_FFT = 6144
-private const val MDX_DIM_F = 3072
+private const val MDX_N_FFT = 5120
+private const val MDX_DIM_F = 2048
 private const val MDX_DIM_T = 256
 private const val MDX_HOP = 1024
 private const val MDX_OVERLAP_FRAMES = 32
-private const val MDX_COMPENSATE = 1.035f
+private const val MDX_COMPENSATE = 1.025f
 private const val MDX_EDGE_TRIM = MDX_N_FFT - MDX_HOP
 private const val LIMIT_THRESHOLD = 0.88
 private const val LIMIT_CEILING = 0.95
@@ -50,43 +50,43 @@ private const val CREPE_MAX_HZ = 1100.0
 private const val CREPE_BIN_OFFSET = 1997.3794084376191
 
 /**
- * Mixed-radix Cooley-Tukey FFT for N = 6144 = 3 x 2048:
- * three radix-2 2048-point FFTs plus a 3-point DFT. Reuses scratch buffers.
+ * Mixed-radix Cooley-Tukey FFT for N = 5120 = 5 x 1024:
+ * five radix-2 1024-point FFTs plus a 5-point DFT. Reuses scratch buffers.
  */
-internal class Fft6144Plan {
-    private val cosTbl = DoubleArray(1024) { cos(2.0 * PI * it / 2048.0) }
-    private val sinTbl = DoubleArray(1024) { sin(2.0 * PI * it / 2048.0) }
-    private val bitRev = IntArray(2048) { i ->
+internal class Fft5120Plan {
+    private val cosTbl = DoubleArray(512) { cos(2.0 * PI * it / 1024.0) }
+    private val sinTbl = DoubleArray(512) { sin(2.0 * PI * it / 1024.0) }
+    private val bitRev = IntArray(1024) { i ->
         var x = i
         var r = 0
-        repeat(11) {
+        repeat(10) {
             r = (r shl 1) or (x and 1)
             x = x shr 1
         }
         r
     }
-    private val twRe = Array(2) { DoubleArray(2048) }
-    private val twIm = Array(2) { DoubleArray(2048) }
-    private val w3Re = Array(3) { DoubleArray(3) }
-    private val w3Im = Array(3) { DoubleArray(3) }
-    private val workRe = Array(3) { DoubleArray(2048) }
-    private val workIm = Array(3) { DoubleArray(2048) }
-    private val bRe = DoubleArray(3)
-    private val bIm = DoubleArray(3)
+    private val twRe = Array(4) { DoubleArray(1024) }
+    private val twIm = Array(4) { DoubleArray(1024) }
+    private val w5Re = Array(5) { DoubleArray(5) }
+    private val w5Im = Array(5) { DoubleArray(5) }
+    private val workRe = Array(5) { DoubleArray(1024) }
+    private val workIm = Array(5) { DoubleArray(1024) }
+    private val bRe = DoubleArray(5)
+    private val bIm = DoubleArray(5)
 
     init {
-        for (n1 in 1..2) {
-            for (k2 in 0 until 2048) {
+        for (n1 in 1..4) {
+            for (k2 in 0 until 1024) {
                 val angle = 2.0 * PI * n1 * k2 / MDX_N_FFT
                 twRe[n1 - 1][k2] = cos(angle)
                 twIm[n1 - 1][k2] = -sin(angle)
             }
         }
-        for (k1 in 0 until 3) {
-            for (n1 in 0 until 3) {
-                val angle = 2.0 * PI * ((n1 * k1) % 3) / 3.0
-                w3Re[k1][n1] = cos(angle)
-                w3Im[k1][n1] = -sin(angle)
+        for (k1 in 0 until 5) {
+            for (n1 in 0 until 5) {
+                val angle = 2.0 * PI * ((n1 * k1) % 5) / 5.0
+                w5Re[k1][n1] = cos(angle)
+                w5Im[k1][n1] = -sin(angle)
             }
         }
     }
@@ -99,23 +99,23 @@ internal class Fft6144Plan {
         require(real.size == MDX_N_FFT && imag.size == MDX_N_FFT) {
             "FFT length must be $MDX_N_FFT"
         }
-        for (n1 in 0 until 3) {
+        for (n1 in 0 until 5) {
             val wr = workRe[n1]
             val wi = workIm[n1]
             var idx = n1
-            for (n2 in 0 until 2048) {
+            for (n2 in 0 until 1024) {
                 wr[n2] = real[idx]
                 wi[n2] = imag[idx]
-                idx += 3
+                idx += 5
             }
-            fft2048(wr, wi, inverse)
+            fft1024(wr, wi, inverse)
         }
         // Forward tables store exp(-i*theta); inverse conjugates the twiddles.
         val twSign = if (inverse) -1.0 else 1.0
-        for (k2 in 0 until 2048) {
+        for (k2 in 0 until 1024) {
             bRe[0] = workRe[0][k2]
             bIm[0] = workIm[0][k2]
-            for (n in 1 until 3) {
+            for (n in 1 until 5) {
                 val ar = workRe[n][k2]
                 val ai = workIm[n][k2]
                 val wr = twRe[n - 1][k2]
@@ -123,19 +123,19 @@ internal class Fft6144Plan {
                 bRe[n] = ar * wr - ai * wi
                 bIm[n] = ar * wi + ai * wr
             }
-            for (k1 in 0 until 3) {
+            for (k1 in 0 until 5) {
                 var sr = 0.0
                 var si = 0.0
-                for (n in 0 until 3) {
-                    val wr = w3Re[k1][n]
-                    val wi = w3Im[k1][n] * twSign
+                for (n in 0 until 5) {
+                    val wr = w5Re[k1][n]
+                    val wi = w5Im[k1][n] * twSign
                     val br = bRe[n]
                     val bi = bIm[n]
                     sr += br * wr - bi * wi
                     si += br * wi + bi * wr
                 }
-                real[k2 + 2048 * k1] = sr
-                imag[k2 + 2048 * k1] = si
+                real[k2 + 1024 * k1] = sr
+                imag[k2 + 1024 * k1] = si
             }
         }
         if (inverse) {
@@ -147,8 +147,8 @@ internal class Fft6144Plan {
         }
     }
 
-    private fun fft2048(re: DoubleArray, im: DoubleArray, inverse: Boolean) {
-        for (i in 0 until 2048) {
+    private fun fft1024(re: DoubleArray, im: DoubleArray, inverse: Boolean) {
+        for (i in 0 until 1024) {
             val j = bitRev[i]
             if (j > i) {
                 val tr = re[i]
@@ -161,11 +161,11 @@ internal class Fft6144Plan {
         }
         val sign = if (inverse) 1.0 else -1.0
         var len = 2
-        while (len <= 2048) {
+        while (len <= 1024) {
             val half = len ushr 1
-            val step = 2048 / len
+            val step = 1024 / len
             var i = 0
-            while (i < 2048) {
+            while (i < 1024) {
                 var j = 0
                 var k = 0
                 while (j < half) {
@@ -191,16 +191,16 @@ internal class Fft6144Plan {
     }
 }
 
-private val sharedFft6144Plan: ThreadLocal<Fft6144Plan> = ThreadLocal.withInitial { Fft6144Plan() }
+private val sharedFft5120Plan: ThreadLocal<Fft5120Plan> = ThreadLocal.withInitial { Fft5120Plan() }
 
-internal fun fft6144(real: DoubleArray, imag: DoubleArray) {
-    require(real.size == MDX_N_FFT && imag.size == MDX_N_FFT) { "fft6144 expects $MDX_N_FFT samples" }
-    checkNotNull(sharedFft6144Plan.get()).forward(real, imag)
+internal fun fft5120(real: DoubleArray, imag: DoubleArray) {
+    require(real.size == MDX_N_FFT && imag.size == MDX_N_FFT) { "fft5120 expects $MDX_N_FFT samples" }
+    checkNotNull(sharedFft5120Plan.get()).forward(real, imag)
 }
 
-internal fun ifft6144(real: DoubleArray, imag: DoubleArray) {
-    require(real.size == MDX_N_FFT && imag.size == MDX_N_FFT) { "ifft6144 expects $MDX_N_FFT samples" }
-    checkNotNull(sharedFft6144Plan.get()).inverse(real, imag)
+internal fun ifft5120(real: DoubleArray, imag: DoubleArray) {
+    require(real.size == MDX_N_FFT && imag.size == MDX_N_FFT) { "ifft5120 expects $MDX_N_FFT samples" }
+    checkNotNull(sharedFft5120Plan.get()).inverse(real, imag)
 }
 
 internal interface MdxSpectralModel {
@@ -247,7 +247,7 @@ internal class OrtMdxSpectralModel(
 }
 
 /**
- * Runs `UVR-MDX-NET-Inst_HQ_3.onnx` separation on interleaved stereo float32 PCM.
+ * Runs `UVR-MDX-NET-Inst_Main.onnx` separation on interleaved stereo float32 PCM.
  * The model predicts the instrumental stem; vocals are computed as mix - acc.
  * Streams chunk-by-chunk so a full song is never resident in memory.
  */
@@ -327,7 +327,7 @@ internal fun runMdxSeparationPipeline(
 
     val window = DoubleArray(MDX_N_FFT) { 0.5 - 0.5 * cos(2.0 * PI * it / MDX_N_FFT) }
     val windowSq = DoubleArray(MDX_N_FFT) { window[it] * window[it] }
-    val fft = Fft6144Plan()
+    val fft = Fft5120Plan()
 
     val tensorData = FloatArray(4 * MDX_DIM_F * MDX_DIM_T)
     val frameRe = DoubleArray(MDX_N_FFT)
@@ -610,7 +610,7 @@ private fun softLimit(sample: Double): Float {
     return (if (sample < 0.0) -limited else limited).toFloat()
 }
 
-// ---------------- CREPE tiny pitch track v4 ----------------
+// ---------------- CREPE Small pitch track v5 ----------------
 
 // Only the 16 kHz result stays resident. Each source block includes the FIR halo.
 internal fun downmixAndResampleTo16k(path: Path, sampleRate: Int, checkActive: () -> Unit): FloatArray {
@@ -805,7 +805,7 @@ internal fun rejectInstrumentBleed(
     }
 }
 
-/** Extracts a pitch track from a stereo f32 vocal stem with CREPE tiny ONNX. */
+/** Extracts a pitch track from a stereo f32 vocal stem with CREPE Small ONNX. */
 internal fun extractCrepePitchTrack(
     vocPcmPath: Path,
     crepeModelPath: Path,
@@ -815,7 +815,7 @@ internal fun extractCrepePitchTrack(
     accPcmPath: Path,
     checkActive: () -> Unit,
 ): PitchTrack {
-    val version = 4
+    val version = 5
     val mono16k = downmixAndResampleTo16k(vocPcmPath, sampleRate, checkActive)
     val hopSamples = max(1, CREPE_SAMPLE_RATE * hopMs / 1000)
     if (mono16k.isEmpty()) {

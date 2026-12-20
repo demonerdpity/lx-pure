@@ -128,8 +128,8 @@ fun KaraokeSettingsRow(karaokeStore: KaraokeLocalStore) {
                 Text(
                     text = when (mode) {
                         AiMode.SERVER -> "将歌曲上传到自建服务器，生成伴奏和音高。需要填写下方配置。"
-                        AiMode.AUTO -> "先用缓存和云端已有伴奏，否则由手机解析，不上传原曲。首次手机解析下载约 64 MB 模型。"
-                        AiMode.DEVICE -> "手机提前分离伴奏并提取音高，不上传原曲。首次下载约 64 MB 模型，建议使用 Wi-Fi。单曲最长 10 分钟。"
+                        AiMode.AUTO -> "先用缓存和云端已有伴奏，否则由手机解析，不上传原曲。首次手机解析下载约 53 MB 分离模型（Inst_Main），内置 CREPE Small。"
+                        AiMode.DEVICE -> "手机提前分离伴奏并提取音高，不上传原曲。首次下载约 53 MB 分离模型（Inst_Main），内置 CREPE Small，建议使用 Wi-Fi。单曲最长 10 分钟。"
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = lxColors.textSecondary,

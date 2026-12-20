@@ -14,11 +14,23 @@ import okio.HashingSource
 import okio.buffer
 import okio.source
 
-private const val MODEL = "UVR-MDX-NET-Inst_HQ_3.onnx"
-private const val MODEL_BYTES = 66759214L
-private const val MODEL_SHA = "317554b07fe1ea5279a77f2b1520a41ea4b93432560c4ffd08792c30fddf9adc"
+private const val MODEL = "UVR-MDX-NET-Inst_Main.onnx"
+private const val MODEL_BYTES = 52786726L
+private const val MODEL_SHA = "8ab401dfe4a548b87deb64f975294bd56ff946aa32903f53b4b24bb13b2cce1e"
 
 internal class KaraokeLocalAi(private val context: Context, private val models: File) {
+    private fun pitchModel(): File {
+        models.mkdirs()
+        val file = File(models, "crepe_small.onnx")
+        context.assets.open(file.name).use { input -> file.outputStream().use { input.copyTo(it) } }
+        return file
+    }
+
+    fun refreshPitch(cache: File): PitchTrack = extractCrepePitchTrack(
+        File(cache, "voc.f32").toPath(), pitchModel().toPath(),
+        accPcmPath = File(cache, "acc.f32").toPath(), checkActive = {},
+    )
+
     private fun valid(file: File): Boolean {
         if (file.length() != MODEL_BYTES) return false
         val hash = HashingSource.sha256(file.source())
@@ -36,7 +48,7 @@ internal class KaraokeLocalAi(private val context: Context, private val models: 
         var failure: IOException? = null
         for (host in listOf("hf-mirror.com", "huggingface.co")) {
             checkActive()
-            update(0.2f, "首次下载手机 AI 模型（约 64 MB）…")
+            update(0.2f, "首次下载手机 AI 模型（约 53 MB）…")
             try {
                 val url = "https://$host/seanghay/uvr_models/resolve/main/$MODEL"
                 client.newCall(Request.Builder().url(url).build()).execute().use { response ->
@@ -78,8 +90,8 @@ internal class KaraokeLocalAi(private val context: Context, private val models: 
         val job = currentCoroutineContext()
         val checkActive = { job.ensureActive() }
         val mdx = model(checkActive, update)
-        val crepe = File(models, "crepe_tiny.onnx")
-        context.assets.open(crepe.name).use { input -> crepe.outputStream().use { input.copyTo(it) } }
+        val crepe = pitchModel()
+
         val work = File(context.cacheDir, "karaoke-inference")
         work.mkdirs()
         val input = File(work, "input.f32")
