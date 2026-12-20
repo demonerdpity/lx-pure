@@ -25,6 +25,7 @@ class KaraokeLocalStore(private val rootDir: File) {
     private val recordsFile: File get() = File(rootDir, "karaoke-records.json")
     private val latencyFile: File get() = File(rootDir, "karaoke-latency.json")
     private val playlistFile: File get() = File(rootDir, "karaoke-playlist.json")
+    private val prepBackendsFile: File get() = File(rootDir, "karaoke-prep-backends.json")
 
     private inline fun <reified T> readJsonOrNull(file: File): T? {
         if (!file.isFile) return null
@@ -145,6 +146,31 @@ class KaraokeLocalStore(private val rootDir: File) {
         val all = merged.values.toList()
         writePlaylist(all)
         return all.filter { !it.deleted }.sortedByDescending { it.addedAt }
+    }
+
+    private fun loadPrepBackendsInternal(): MutableMap<String, String> =
+        readJsonOrNull<Map<String, String>>(prepBackendsFile)?.toMutableMap() ?: mutableMapOf()
+
+    @Synchronized
+    fun getPrepBackend(stemKey: String): PrepBackend? {
+        val raw = loadPrepBackendsInternal()[stemKey] ?: return null
+        return PrepBackend.entries.firstOrNull { it.name == raw }
+    }
+
+    @Synchronized
+    fun savePrepBackend(stemKey: String, backend: PrepBackend) {
+        val map = loadPrepBackendsInternal()
+        if (map[stemKey] == backend.name) return
+        map[stemKey] = backend.name
+        writeJson(prepBackendsFile, json.encodeToString<Map<String, String>>(map))
+    }
+
+    @Synchronized
+    fun removePrepBackend(stemKey: String) {
+        val map = loadPrepBackendsInternal()
+        if (map.remove(stemKey) != null) {
+            writeJson(prepBackendsFile, json.encodeToString<Map<String, String>>(map))
+        }
     }
 
     private fun loadLatencyProfilesInternal(): List<LatencyProfile> =

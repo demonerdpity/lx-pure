@@ -121,6 +121,7 @@ import com.lxpure.music.core.karaoke.LatencyProfile
 import com.lxpure.music.core.karaoke.PitchBar
 import com.lxpure.music.core.karaoke.PitchTrack
 import com.lxpure.music.core.karaoke.PitchVerdict
+import com.lxpure.music.core.karaoke.PrepBackend
 import com.lxpure.music.core.karaoke.ReverbPreset
 import com.lxpure.music.core.karaoke.decodeAudioToStereoF32Pcm
 import com.lxpure.music.core.karaoke.encodePcmMixToM4a
@@ -158,6 +159,8 @@ enum class MobileKaraokeMode { LOCAL_FAST, AI_FULL }
 private enum class StemSource { CLOUD, DEVICE, LOCAL }
 
 private enum class MicPendingAction { START_SINGING, CALIBRATE }
+
+private enum class AiPrepareAction { START, RETRY, REGENERATE }
 
 private data class PreparedKaraokeAssets(
     val accFile: File,
@@ -225,6 +228,11 @@ fun MobileKaraokeScreen(
         prepManager?.hasValidLocalAiCache(stemKey) == true
     }
     val autoReuseAiOnOpen = initialPrepJob != null || hasInitialAiCache
+    var chosenBackend by remember(stemKey) {
+        mutableStateOf(prepManager?.savedBackend(stemKey) ?: initialPrepJob?.backend)
+    }
+    var showBackendChoice by remember { mutableStateOf(false) }
+    var pendingAiAction by remember { mutableStateOf<AiPrepareAction?>(null) }
     var selectedMode by remember(stemKey) {
         mutableStateOf(
             if (autoReuseAiOnOpen || karaokeStore.loadConfig().canPrepare) {
@@ -348,7 +356,7 @@ fun MobileKaraokeScreen(
         fastTempDir = null
     }
 
-    fun triggerAiPrep(force: Boolean) {
+    fun triggerAiPrep(force: Boolean, backend: PrepBackend?) {
         hasStartedPrep = true
         prepareError = null
         fallbackNotice = null
@@ -357,18 +365,47 @@ fun MobileKaraokeScreen(
         if (force) {
             preparedAssets = null
         }
+        if (backend != null) chosenBackend = backend
         val manager = prepManager
         if (manager != null) {
             scope.launch {
                 manager.startOrReuse(
                     track = track,
                     forceRegenerate = force,
+                    backend = backend,
                     resolveAudio = resolveAudioFile,
                 )
             }
         } else {
-            prepareAttempt++
+            val config = karaokeStore.loadConfig()
+            if (backend == PrepBackend.DEVICE || !config.isConfigured) {
+                hasStartedPrep = false
+                prepareProgress = 0f
+                prepareStep = "选择伴奏生成方式"
+                prepareError = if (backend == PrepBackend.DEVICE) {
+                    "手机处理暂不可用，请重新进入 K 歌页面"
+                } else {
+                    "请先在「设置 → K 歌服务」配置服务器地址与令牌"
+                }
+            } else {
+                prepareAttempt++
+            }
         }
+    }
+
+    fun openBackendChoice(action: AiPrepareAction) {
+        pendingAiAction = action
+        showBackendChoice = true
+    }
+
+    fun runAiWithBackend(action: AiPrepareAction, backend: PrepBackend) {
+        val config = karaokeStore.loadConfig()
+        if (backend == PrepBackend.CLOUD && !config.isConfigured) {
+            showKaraokeConfigDialog = true
+            return
+        }
+        chosenBackend = backend
+        triggerAiPrep(force = action == AiPrepareAction.REGENERATE, backend = backend)
     }
 
     fun startFastPrepare() {
@@ -714,9 +751,13 @@ fun MobileKaraokeScreen(
 
         if (prepManager != null) {
             if (autoReuseAiOnOpen) {
+                val activeBackend = prepManager.activeJob.value
+                    ?.takeIf { it.stemKey == stemKey && it.error == null }
+                    ?.backend
                 prepManager.startOrReuse(
                     track = track,
                     forceRegenerate = false,
+                    backend = activeBackend,
                     resolveAudio = resolveAudioFile,
                 )
                 if (prepManager.activeJob.value?.stemKey != stemKey) {
@@ -732,8 +773,9 @@ fun MobileKaraokeScreen(
         }
 
         if (!hasStartedPrep || selectedMode != MobileKaraokeMode.AI_FULL) return@LaunchedEffect
-        if (karaokeStore.loadConfig().aiMode != com.lxpure.music.core.karaoke.AiMode.SERVER) {
-            prepareError = "手机解析服务未就绪，请重新进入 K 歌"
+        val fallbackConfig = karaokeStore.loadConfig()
+        if (chosenBackend == PrepBackend.DEVICE || !fallbackConfig.isConfigured) {
+            prepareError = "手机处理暂不可用，请重新进入 K 歌页面"
             return@LaunchedEffect
         }
 
@@ -1157,18 +1199,38 @@ fun MobileKaraokeScreen(
                         onStartPrepare = {
                             if (selectedMode == MobileKaraokeMode.LOCAL_FAST) {
                                 startFastPrepare()
-                            } else if (!karaokeStore.loadConfig().canPrepare) {
-                                showKaraokeConfigDialog = true
                             } else {
-                                triggerAiPrep(force = false)
+                                openBackendChoice(AiPrepareAction.START)
                             }
                         },
-                        onRegenerate = { triggerAiPrep(force = true) },
+                        onRegenerate = {
+                            if (selectedMode == MobileKaraokeMode.LOCAL_FAST) {
+                                startFastPrepare()
+                            } else {
+                                val route = chosenBackend ?: prepManager?.savedBackend(stemKey)
+                                    ?: prepManager?.activeJob?.value
+                                        ?.takeIf { it.stemKey == stemKey }
+                                        ?.backend
+                                if (route == null) {
+                                    openBackendChoice(AiPrepareAction.REGENERATE)
+                                } else {
+                                    runAiWithBackend(AiPrepareAction.REGENERATE, route)
+                                }
+                            }
+                        },
                         onRetryPrepare = {
                             if (selectedMode == MobileKaraokeMode.LOCAL_FAST) {
                                 startFastPrepare()
                             } else {
-                                triggerAiPrep(force = false)
+                                val route = chosenBackend ?: prepManager?.savedBackend(stemKey)
+                                    ?: prepManager?.activeJob?.value
+                                        ?.takeIf { it.stemKey == stemKey }
+                                        ?.backend
+                                if (route == null) {
+                                    openBackendChoice(AiPrepareAction.RETRY)
+                                } else {
+                                    runAiWithBackend(AiPrepareAction.RETRY, route)
+                                }
                             }
                         },
                         canBackgroundPrepare = selectedMode == MobileKaraokeMode.AI_FULL &&
@@ -1401,12 +1463,68 @@ fun MobileKaraokeScreen(
         }
     }
 
+    if (showBackendChoice) {
+        val action = pendingAiAction ?: AiPrepareAction.START
+        AlertDialog(
+            onDismissRequest = {
+                showBackendChoice = false
+                pendingAiAction = null
+            },
+            title = { Text("选择 AI 处理方式") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        when (action) {
+                            AiPrepareAction.REGENERATE -> "重新生成《${track.title}》的 AI 伴奏，请选择处理方式。"
+                            AiPrepareAction.RETRY -> "重试《${track.title}》的 AI 伴奏，请选择处理方式。"
+                            AiPrepareAction.START -> "《${track.title}》将分离人声并生成音高打分轨，请选择处理方式。"
+                        }
+                    )
+                    Button(
+                        onClick = {
+                            showBackendChoice = false
+                            pendingAiAction = null
+                            runAiWithBackend(action, PrepBackend.DEVICE)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Text("手机处理 · 本机完成，不上传原曲")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showBackendChoice = false
+                            pendingAiAction = null
+                            runAiWithBackend(action, PrepBackend.CLOUD)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Text("云端处理 · 上传到自建 K 歌服务")
+                    }
+                    Text(
+                        text = "已有有效缓存会直接复用；重新生成时按所选方式处理。",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White.copy(alpha = 0.68f),
+                    )
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = {
+                    showBackendChoice = false
+                    pendingAiAction = null
+                }) { Text("取消") }
+            },
+        )
+    }
+
     if (showKaraokeConfigDialog) {
         AlertDialog(
             onDismissRequest = { showKaraokeConfigDialog = false },
-            title = { Text("尚未配置 K 歌服务") },
+            title = { Text("尚未配置云端 K 歌服务") },
             text = {
-                Text("请在设置中选择手机或智能解析，或填写服务器配置；也可切换「本地极速伴奏」直接演唱。")
+                Text("已选择云端处理，请先在「设置 → K 歌服务」填写服务器地址与访问令牌；也可以改用「手机处理」，无需配置云端，或切换「本地极速伴奏」直接演唱。")
             },
             confirmButton = {
                 TextButton(
@@ -1547,7 +1665,7 @@ private fun PrepareStageContent(
     )
     val modeCardsEnabled = !isPreparing
     val offlineNotice = if (preparedAssets?.stemSource == StemSource.LOCAL) {
-        "当前为本地离线伴奏，配置「设置 → K 歌服务」可解锁云端 AI 精准人声分离"
+        "当前为本地极速伴奏（非 AI 分离）；切换到「AI 完整 K 歌」可选择手机处理或云端处理"
     } else {
         null
     }

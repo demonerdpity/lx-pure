@@ -17,6 +17,9 @@ import kotlinx.serialization.json.intOrNull
 
 enum class AiMode(val label: String) { AUTO("智能"), DEVICE("手机"), SERVER("服务器") }
 
+/** Per-task AI processing choice: phone-only or cloud-only. */
+enum class PrepBackend(val label: String) { DEVICE("手机处理"), CLOUD("云端处理") }
+
 @Serializable
 data class KaraokeServerConfig(
     val serverUrl: String = "",
@@ -25,6 +28,11 @@ data class KaraokeServerConfig(
 ) {
     val canPrepare: Boolean get() = aiMode != AiMode.SERVER || isConfigured
     val useCloudStems: Boolean get() = aiMode != AiMode.DEVICE && isConfigured
+
+    fun canPrepare(backend: PrepBackend): Boolean = when (backend) {
+        PrepBackend.DEVICE -> true
+        PrepBackend.CLOUD -> isConfigured
+    }
 
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank() && apiToken.isNotBlank()

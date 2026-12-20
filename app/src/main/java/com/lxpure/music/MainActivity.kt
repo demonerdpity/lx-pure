@@ -49,8 +49,10 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarData
@@ -92,6 +94,7 @@ import androidx.core.content.FileProvider
 import androidx.core.view.WindowInsetsControllerCompat
 import com.lxpure.music.core.karaoke.KaraokePrepJobState
 import com.lxpure.music.core.karaoke.KaraokeQueueItemStatus
+import com.lxpure.music.core.karaoke.PrepBackend
 import com.lxpure.music.core.karaoke.karaokeSongKey
 import com.lxpure.music.core.update.AppUpdateState
 import com.lxpure.music.data.repository.CreatePlaylistResult
@@ -247,6 +250,7 @@ private fun LxPureRoot(container: AppContainer) {
     var pendingSearchRequest by remember { mutableStateOf<PendingSearchRequest?>(null) }
     var searchRequestSeq by remember { mutableLongStateOf(0L) }
     var showKaraokeConfigRequiredDialog by remember { mutableStateOf(false) }
+    var karaokeChoiceRequest by remember { mutableStateOf<KaraokeChoiceRequest?>(null) }
 
     val hasReadySource = remember(sources) {
         sources.any { it.enabled && it.status == UserApiRuntimeStatus.READY }
@@ -259,10 +263,22 @@ private fun LxPureRoot(container: AppContainer) {
         }
     }
 
-    fun requireKaraokeConfigured(): Boolean {
-        if (container.karaokeStore.loadConfig().canPrepare) return true
-        showKaraokeConfigRequiredDialog = true
-        return false
+    fun executeKaraokeChoice(request: KaraokeChoiceRequest, backend: PrepBackend) {
+        val manager = container.karaokePrepManager
+        when (request.action) {
+            KaraokeChoiceAction.PREPARE_TRACK -> request.track?.let { track ->
+                manager.startOrReuse(track, backend = backend) { resolveKaraokeAudio(track) }
+                showToast("正在后台按「${backend.label}」准备《${track.title}》K 歌伴奏")
+            }
+            KaraokeChoiceAction.ENQUEUE_TRACK -> request.track?.let { track ->
+                manager.addToKaraokePlaylist(track, backend, resolveKaraokeAudio)
+                showToast("已按「${backend.label}」加入卡拉OK歌单并排队解析《${track.title}》")
+            }
+            KaraokeChoiceAction.RETRY_UNREADY -> {
+                manager.retryUnreadyInPlaylist(resolveKaraokeAudio, backend)
+                showToast("正在按「${backend.label}」重新排队解析未就绪歌曲…")
+            }
+        }
     }
 
     fun triggerTrackDownload(track: Track) {
@@ -652,9 +668,7 @@ private fun LxPureRoot(container: AppContainer) {
                                 (status == null && item.stemReady)
                         },
                         onOpenKaraokePlaylist = {
-                            if (requireKaraokeConfigured()) {
-                                backStack.add(SubRoute.KaraokePlaylist)
-                            }
+                            backStack.add(SubRoute.KaraokePlaylist)
                         }
                     )
 
@@ -1092,19 +1106,14 @@ private fun LxPureRoot(container: AppContainer) {
                         bottomPadding = contentBottomPadding,
                         onBack = { popBackStack() },
                         onRefresh = {
-                            if (requireKaraokeConfigured()) {
-                                container.karaokePrepManager.retryUnreadyInPlaylist(resolveKaraokeAudio)
-                                showToast("正在刷新卡拉OK歌单并重新排队…")
-                            }
+                            karaokeChoiceRequest = KaraokeChoiceRequest(KaraokeChoiceAction.RETRY_UNREADY, null)
                         },
                         onStartKaraoke = { item ->
-                            if (requireKaraokeConfigured()) {
-                                val track = container.karaokePrepManager.decodeTrack(item)
-                                if (playerState.isPlaying) {
-                                    container.playerController.togglePlayPause()
-                                }
-                                karaokeTrack = track
+                            val track = container.karaokePrepManager.decodeTrack(item)
+                            if (playerState.isPlaying) {
+                                container.playerController.togglePlayPause()
                             }
+                            karaokeTrack = track
                         },
                         onRemove = { item ->
                             container.karaokePrepManager.removeFromKaraokePlaylist(item.songKey)
@@ -1200,12 +1209,10 @@ private fun LxPureRoot(container: AppContainer) {
                             KaraokePrepCapsule(
                                 job = prepJob,
                                 onOpenKaraoke = {
-                                    if (requireKaraokeConfigured()) {
-                                        if (prepJob.isReady && playerState.isPlaying) {
-                                            container.playerController.togglePlayPause()
-                                        }
-                                        karaokeTrack = prepJob.track
+                                    if (prepJob.isReady && playerState.isPlaying) {
+                                        container.playerController.togglePlayPause()
                                     }
+                                    karaokeTrack = prepJob.track
                                 },
                                 onDismiss = {
                                     if (prepJob.isReady || prepJob.error != null) {
@@ -1446,27 +1453,15 @@ private fun LxPureRoot(container: AppContainer) {
                 onAddToPlaylist = { addToPlaylistTrack = track },
                 onDownload = { triggerTrackDownload(track) },
                 onPrepareKaraoke = {
-                    if (requireKaraokeConfigured()) {
-                        container.karaokePrepManager.startOrReuse(track) {
-                            resolveTrackAudioFileForKaraoke(
-                                context = context,
-                                container = container,
-                                track = track,
-                                preferredQuality = settings.preferredQuality,
-                                downloadedRecords = downloads.associateBy { it.trackId }
-                            )
-                        }
-                        showToast("正在后台准备《${track.title}》K 歌伴奏…")
-                    }
+                    karaokeChoiceRequest = KaraokeChoiceRequest(KaraokeChoiceAction.PREPARE_TRACK, track)
                 },
                 isInKaraokePlaylist = inKaraokePlaylist,
                 onToggleKaraokePlaylist = {
                     if (inKaraokePlaylist) {
                         container.karaokePrepManager.removeFromKaraokePlaylist(actionSongKey)
                         showToast("已移出卡拉OK歌单")
-                    } else if (requireKaraokeConfigured()) {
-                        container.karaokePrepManager.addToKaraokePlaylist(track, resolveKaraokeAudio)
-                        showToast("已加入卡拉OK歌单，正在后台排队解析《${track.title}》")
+                    } else {
+                        karaokeChoiceRequest = KaraokeChoiceRequest(KaraokeChoiceAction.ENQUEUE_TRACK, track)
                     }
                 },
                 onMoveWithinPlaylist = activeUserPlaylist?.let { playlist ->
@@ -1527,12 +1522,68 @@ private fun LxPureRoot(container: AppContainer) {
             )
         }
 
+        karaokeChoiceRequest?.let { request ->
+            AlertDialog(
+                onDismissRequest = { karaokeChoiceRequest = null },
+                title = { Text("选择 AI 处理方式") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            when (request.action) {
+                                KaraokeChoiceAction.PREPARE_TRACK ->
+                                    "为《${request.track?.title.orEmpty()}》提前准备 K 歌伴奏，请选择处理方式。"
+                                KaraokeChoiceAction.ENQUEUE_TRACK ->
+                                    "《${request.track?.title.orEmpty()}》加入卡拉OK歌单并排队解析，请选择处理方式。"
+                                KaraokeChoiceAction.RETRY_UNREADY ->
+                                    "重新排队解析未就绪歌曲，本次批量任务统一使用所选方式。"
+                            }
+                        )
+                        Button(
+                            onClick = {
+                                val chosen = request
+                                karaokeChoiceRequest = null
+                                executeKaraokeChoice(chosen, PrepBackend.DEVICE)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Text("手机处理 · 本机完成，不上传原曲")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val chosen = request
+                                karaokeChoiceRequest = null
+                                if (!container.karaokeStore.loadConfig().isConfigured) {
+                                    showKaraokeConfigRequiredDialog = true
+                                } else {
+                                    executeKaraokeChoice(chosen, PrepBackend.CLOUD)
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Text("云端处理 · 上传到自建 K 歌服务")
+                        }
+                        Text(
+                            text = "已有有效缓存会直接复用；已保存选择的歌曲在重试或恢复时沿用原选择。",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = lxColors.textTertiary,
+                        )
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { karaokeChoiceRequest = null }) { Text("取消") }
+                },
+            )
+        }
+
         if (showKaraokeConfigRequiredDialog) {
             AlertDialog(
                 onDismissRequest = { showKaraokeConfigRequiredDialog = false },
-                title = { Text("尚未配置 K 歌服务") },
+                title = { Text("尚未配置云端 K 歌服务") },
                 text = {
-                    Text("请在「设置 → K 歌服务」选择手机或智能解析，也可以配置服务器地址与访问令牌。")
+                    Text("已选择云端处理，请先在「设置 → K 歌服务」填写服务器地址与访问令牌；也可以改选「手机处理」，无需配置云端。")
                 },
                 confirmButton = {
                     TextButton(onClick = {
@@ -1553,6 +1604,10 @@ private fun LxPureRoot(container: AppContainer) {
         }
     }
 }
+
+private enum class KaraokeChoiceAction { PREPARE_TRACK, ENQUEUE_TRACK, RETRY_UNREADY }
+
+private data class KaraokeChoiceRequest(val action: KaraokeChoiceAction, val track: Track?)
 
 @Composable
 private fun KaraokePrepCapsule(
