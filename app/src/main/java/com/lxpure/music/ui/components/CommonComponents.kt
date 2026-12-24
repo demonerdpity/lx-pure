@@ -9,15 +9,18 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -40,6 +43,8 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -52,11 +57,14 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.VerticalAlignBottom
 import androidx.compose.material.icons.rounded.VerticalAlignTop
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -72,6 +80,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -88,11 +97,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -109,6 +120,7 @@ import coil.request.ImageRequest
 import coil.size.Precision
 import com.lxpure.music.core.player.PlaybackProgress
 import com.lxpure.music.core.player.PlayerState
+import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.domain.model.UserPlaylist
 import com.lxpure.music.ui.theme.LocalLxColors
@@ -299,6 +311,250 @@ fun MiniEqualizerIndicator(
     }
 }
 
+val LocalDownloadedQualities = compositionLocalOf<Map<String, AudioQuality>> { emptyMap() }
+
+class TrackSelectionState {
+    var active by mutableStateOf(false)
+        private set
+    var selectedIds by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    fun enter(initialTrackId: String? = null) {
+        active = true
+        if (initialTrackId != null) {
+            selectedIds = selectedIds + initialTrackId
+        }
+    }
+
+    fun exit() {
+        active = false
+        selectedIds = emptySet()
+    }
+
+    fun toggle(trackId: String) {
+        if (!active) active = true
+        selectedIds = if (trackId in selectedIds) selectedIds - trackId else selectedIds + trackId
+    }
+
+    fun toggleSelectAll(tracks: List<Track>) {
+        val downloadableIds = tracks.filter { !it.isLocal }.map { it.id }.distinct()
+        if (downloadableIds.isEmpty()) return
+        val allSelected = downloadableIds.all { it in selectedIds }
+        selectedIds = if (allSelected) {
+            selectedIds - downloadableIds.toSet()
+        } else {
+            selectedIds + downloadableIds
+        }
+    }
+}
+
+@Composable
+fun rememberTrackSelectionState(scopeKey: Any? = Unit): TrackSelectionState =
+    remember(scopeKey) { TrackSelectionState() }
+
+@Composable
+fun TrackBatchSelectionBar(
+    tracks: List<Track>,
+    selection: TrackSelectionState,
+    onDownloadSelected: (List<Track>) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val lxColors = LocalLxColors.current
+    val downloadable = remember(tracks) {
+        tracks.filter { !it.isLocal }.distinctBy { it.id }
+    }
+    val selectedList = remember(downloadable, selection.selectedIds) {
+        downloadable.filter { it.id in selection.selectedIds }
+    }
+    val allSelected = downloadable.isNotEmpty() && selectedList.size == downloadable.size
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = lxColors.surfaceElevated,
+        border = BorderStroke(1.dp, lxColors.accent.copy(alpha = 0.35f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = "已选 ${selectedList.size}/${downloadable.size}",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = lxColors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(
+                onClick = { selection.toggleSelectAll(downloadable) },
+                enabled = downloadable.isNotEmpty(),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(if (allSelected) "取消全选" else "全选", color = lxColors.accent)
+            }
+            Button(
+                onClick = { onDownloadSelected(selectedList) },
+                enabled = selectedList.isNotEmpty(),
+                shape = RoundedCornerShape(50),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = lxColors.accent,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = if (selectedList.isEmpty()) "下载" else "下载(${selectedList.size})",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                )
+            }
+            TextButton(
+                onClick = { selection.exit() },
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+            ) {
+                Text("取消", color = lxColors.textSecondary)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DownloadQualitySheet(
+    title: String,
+    defaultQuality: AudioQuality,
+    forceDarkStatusBar: Boolean = false,
+    onDismiss: () -> Unit,
+    onConfirm: (AudioQuality) -> Unit
+) {
+    val lxColors = LocalLxColors.current
+    var selected by remember(defaultQuality) { mutableStateOf(defaultQuality) }
+    val options = remember {
+        listOf(
+            AudioQuality.FLAC24 to "24bit 母带级无损音质",
+            AudioQuality.FLAC to "CD 级无损 FLAC 音质",
+            AudioQuality.Q320K to "高码率 320kbps 清晰音质",
+            AudioQuality.Q128K to "标准 128kbps 节省空间"
+        )
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = lxColors.surfaceElevated,
+        contentColor = lxColors.textPrimary
+    ) {
+        SyncDialogSystemBars(
+            useLightStatusBars = !lxColors.isDark && !forceDarkStatusBar,
+            useLightNavigationBars = !lxColors.isDark
+        )
+        Column(modifier = Modifier.padding(bottom = 24.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = lxColors.textPrimary
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "若音源暂无所选音质，将自动向下匹配可用音质",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = lxColors.textSecondary
+                )
+            }
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = lxColors.hairline
+            )
+            options.forEach { (quality, desc) ->
+                val active = quality == selected
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (active) lxColors.accentSoft.copy(alpha = 0.5f) else Color.Transparent)
+                        .clickable { selected = quality }
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = quality.label,
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                                ),
+                                color = if (active) lxColors.accent else lxColors.textPrimary
+                            )
+                            SmallPillBadge(
+                                text = quality.downloadedLabel,
+                                background = if (active) lxColors.accent.copy(alpha = 0.2f) else lxColors.hairline,
+                                contentColor = if (active) lxColors.accent else lxColors.textSecondary
+                            )
+                        }
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = desc,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = lxColors.textSecondary
+                        )
+                    }
+                    if (active) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = "已选择",
+                            tint = lxColors.accent,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("取消", color = lxColors.textSecondary)
+                }
+                Button(
+                    onClick = { onConfirm(selected) },
+                    modifier = Modifier.weight(2f),
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = lxColors.accent,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    contentPadding = PaddingValues(vertical = 11.dp)
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("开始下载", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold))
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TrackListItem(
     track: Track,
@@ -308,18 +564,47 @@ fun TrackListItem(
     onMoreClick: () -> Unit,
     indexLabel: Int? = null,
     showSourceBadge: Boolean = false,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    selectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onLongClick: (() -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
+    val downloadedQuality = LocalDownloadedQualities.current[track.id]
+    val haptics = LocalHapticFeedback.current
+    val canSelect = !track.isLocal
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .background(if (selectionMode && isSelected) lxColors.accentSoft.copy(alpha = 0.55f) else Color.Transparent)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = if (onLongClick != null && canSelect) {
+                    {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onLongClick()
+                    }
+                } else null
+            )
             .padding(horizontal = 18.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        if (indexLabel != null) {
+        if (selectionMode) {
+            Box(
+                modifier = Modifier.width(30.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (canSelect) {
+                    Icon(
+                        imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                        contentDescription = if (isSelected) "已选中" else "未选中",
+                        tint = if (isSelected) lxColors.accent else lxColors.textTertiary,
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+            }
+        } else if (indexLabel != null) {
             Box(
                 modifier = Modifier.width(28.dp),
                 contentAlignment = Alignment.CenterStart
@@ -409,13 +694,24 @@ fun TrackListItem(
             }
         }
 
-        IconButton(onClick = onMoreClick) {
-            Icon(
-                imageVector = Icons.Rounded.MoreVert,
-                contentDescription = "更多操作",
-                tint = lxColors.textTertiary,
-                modifier = Modifier.size(20.dp)
+        if (downloadedQuality != null) {
+            Spacer(Modifier.width(8.dp))
+            SmallPillBadge(
+                text = downloadedQuality.downloadedLabel,
+                background = lxColors.accentSoft,
+                contentColor = lxColors.accent
             )
+        }
+
+        if (!selectionMode) {
+            IconButton(onClick = onMoreClick) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = "更多操作",
+                    tint = lxColors.textTertiary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
     }
 }

@@ -38,8 +38,8 @@ android {
         applicationId = "io.github.demonerdpity.lxpure.sync"
         minSdk = 26
         targetSdk = 35
-        versionCode = 36
-        versionName = "1.2.8"
+        versionCode = 37
+        versionName = "1.2.9"
         buildConfigField("boolean", "LX_SYNC_ALLOW_LOOPBACK", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

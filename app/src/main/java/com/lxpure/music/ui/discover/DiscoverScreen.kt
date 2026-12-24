@@ -1,5 +1,6 @@
 package com.lxpure.music.ui.discover
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -26,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
@@ -65,9 +67,11 @@ import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.OnlinePlaylist
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.ui.components.AlbumArtwork
+import com.lxpure.music.ui.components.TrackBatchSelectionBar
 import kotlinx.coroutines.CancellationException
 import com.lxpure.music.ui.components.TrackListFastScroller
 import com.lxpure.music.ui.components.TrackListItem
+import com.lxpure.music.ui.components.rememberTrackSelectionState
 import com.lxpure.music.ui.theme.LocalLxColors
 
 val DISCOVER_SUPPORTED_SOURCES: List<MusicSource> = listOf(
@@ -405,7 +409,8 @@ fun OnlinePlaylistDetailScreen(
     onBack: () -> Unit,
     onPlayTracks: (List<Track>, Int) -> Unit,
     onSaveToLibrary: (PlaylistDetailResult) -> Unit,
-    onTrackMore: (Track) -> Unit
+    onTrackMore: (Track) -> Unit,
+    onBatchDownload: ((List<Track>) -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
     val onPrimaryColor = MaterialTheme.colorScheme.onPrimary
@@ -415,6 +420,11 @@ fun OnlinePlaylistDetailScreen(
     var isSaved by remember(loadKey) { mutableStateOf(false) }
     var retryNonce by remember(loadKey) { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
+    val selection = rememberTrackSelectionState(loadKey)
+
+    BackHandler(enabled = selection.active) {
+        selection.exit()
+    }
 
     val showTopBarTitle by remember(detail) {
         derivedStateOf {
@@ -486,6 +496,15 @@ fun OnlinePlaylistDetailScreen(
                     .weight(1f)
                     .alpha(topBarTitleAlpha)
             )
+            if (onBatchDownload != null && detail?.tracks?.any { !it.isLocal } == true) {
+                IconButton(onClick = { if (selection.active) selection.exit() else selection.enter() }) {
+                    Icon(
+                        imageVector = Icons.Rounded.Checklist,
+                        contentDescription = if (selection.active) "退出多选" else "多选下载",
+                        tint = if (selection.active) lxColors.accent else lxColors.textPrimary
+                    )
+                }
+            }
         }
 
         when {
@@ -529,6 +548,9 @@ fun OnlinePlaylistDetailScreen(
             }
             detail != null -> {
                 val res = detail!!
+                val hasDownloadable = remember(res.tracks, onBatchDownload) {
+                    onBatchDownload != null && res.tracks.any { !it.isLocal }
+                }
                 val currentTrackIndex = remember(res.tracks, currentTrackId) {
                     currentTrackId?.let { id -> res.tracks.indexOfFirst { it.id == id } } ?: -1
                 }
@@ -536,6 +558,16 @@ fun OnlinePlaylistDetailScreen(
                     res.tracks.size < 15 -> 0.dp
                     currentTrackIndex >= 0 -> 114.dp
                     else -> 74.dp
+                }
+                if (selection.active && hasDownloadable && onBatchDownload != null) {
+                    TrackBatchSelectionBar(
+                        tracks = res.tracks,
+                        selection = selection,
+                        onDownloadSelected = { chosen ->
+                            onBatchDownload(chosen)
+                            selection.exit()
+                        }
+                    )
                 }
                 Box(
                     modifier = Modifier
@@ -614,12 +646,22 @@ fun OnlinePlaylistDetailScreen(
                         }
 
                         itemsIndexed(res.tracks, key = { idx, t -> "${t.id}_$idx" }) { index, track ->
+                            val canSelect = hasDownloadable && !track.isLocal
                             TrackListItem(
                                 track = track,
                                 isCurrent = track.id == currentTrackId,
                                 isPlaying = isPlaying && track.id == currentTrackId,
                                 indexLabel = index + 1,
-                                onClick = { onPlayTracks(res.tracks, index) },
+                                selectionMode = selection.active,
+                                isSelected = track.id in selection.selectedIds,
+                                onLongClick = if (canSelect) ({ selection.enter(track.id) }) else null,
+                                onClick = {
+                                    if (selection.active) {
+                                        if (canSelect) selection.toggle(track.id)
+                                    } else {
+                                        onPlayTracks(res.tracks, index)
+                                    }
+                                },
                                 onMoreClick = { onTrackMore(track) }
                             )
                         }

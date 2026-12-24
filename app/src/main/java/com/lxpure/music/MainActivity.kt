@@ -64,6 +64,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -115,7 +116,9 @@ import com.lxpure.music.domain.model.UserApiRuntimeStatus
 import com.lxpure.music.domain.model.UserPlaylist
 import com.lxpure.music.ui.components.AddToPlaylistSheet
 import com.lxpure.music.ui.components.AppUpdateDialog
+import com.lxpure.music.ui.components.DownloadQualitySheet
 import com.lxpure.music.ui.components.FloatingMiniPlayer
+import com.lxpure.music.ui.components.LocalDownloadedQualities
 import com.lxpure.music.ui.components.TrackActionSheet
 import com.lxpure.music.ui.discover.DiscoverScreen
 import com.lxpure.music.ui.discover.DiscoverSessionState
@@ -281,35 +284,69 @@ private fun LxPureRoot(container: AppContainer) {
         }
     }
 
-    fun triggerTrackDownload(track: Track) {
-        val existing = downloads.firstOrNull { it.trackId == track.id }
-        when (existing?.status) {
-            DownloadStatus.COMPLETED -> {
-                scope.launch {
-                    val validLocal = container.downloadManager.getLocalCachedPath(track.id)
-                    if (validLocal != null) {
-                        showToast("《${track.title}》已离线保存")
-                    } else {
-                        showToast("离线文件已失效，重新下载《${track.title}》…")
-                        container.downloadManager.enqueueDownload(track, settings.preferredQuality) { msg ->
-                            showToast(msg)
+    var pendingDownloadTracks by remember { mutableStateOf<List<Track>?>(null) }
+
+    fun executeDownloadWithQuality(tracks: List<Track>, quality: AudioQuality) {
+        val valid = tracks.filter { !it.isLocal }.distinctBy(Track::id)
+        if (valid.isEmpty()) {
+            showToast("本地音乐无需下载")
+            return
+        }
+        if (valid.size == 1) {
+            val track = valid.first()
+            val existing = downloads.firstOrNull { it.trackId == track.id }
+            when (existing?.status) {
+                DownloadStatus.COMPLETED -> {
+                    scope.launch {
+                        val validLocal = container.downloadManager.getLocalCachedPath(track.id)
+                        if (validLocal != null && existing.quality.priority >= quality.priority) {
+                            showToast("《${track.title}》已离线保存 (${existing.quality.downloadedLabel})")
+                        } else {
+                            showToast("开始下载《${track.title}》(${quality.downloadedLabel}，缺音质自动降级)…")
+                            container.downloadManager.enqueueDownload(track, quality) { msg ->
+                                showToast(msg)
+                            }
                         }
                     }
+                    return
                 }
-                return
+                DownloadStatus.QUEUED, DownloadStatus.DOWNLOADING -> {
+                    showToast("《${track.title}》正在后台下载中")
+                    return
+                }
+                else -> Unit
             }
-            DownloadStatus.QUEUED, DownloadStatus.DOWNLOADING -> {
-                showToast("《${track.title}》正在后台下载中")
-                return
+            showToast("开始下载《${track.title}》(${quality.downloadedLabel}，缺音质自动降级)…")
+            container.downloadManager.enqueueDownload(track, quality) { msg ->
+                showToast(msg)
             }
-            else -> Unit
+        } else {
+            container.downloadManager.enqueueBatchDownload(valid, quality) { queued, skipped ->
+                val msg = buildString {
+                    if (queued > 0) append("已加入 $queued 首下载队列（目标 ${quality.downloadedLabel}，缺音质自动降级）")
+                    else append("所选歌曲均已下载同等或更高音质")
+                    if (queued > 0 && skipped > 0) append("，跳过 $skipped 首")
+                }
+                showToast(msg)
+            }
         }
-        if (!track.isLocal) {
-            showToast("开始离线下载《${track.title}》…")
+    }
+
+    fun requestDownloadTracks(tracks: List<Track>) {
+        val valid = tracks.filter { !it.isLocal }.distinctBy(Track::id)
+        if (valid.isEmpty()) {
+            showToast("所选曲目均为本地音频，无需下载")
+            return
         }
-        container.downloadManager.enqueueDownload(track, settings.preferredQuality) { msg ->
-            showToast(msg)
+        pendingDownloadTracks = valid
+    }
+
+    fun triggerTrackDownload(track: Track) {
+        if (track.isLocal) {
+            showToast("本地音乐无需下载")
+            return
         }
+        pendingDownloadTracks = listOf(track)
     }
 
     val audioPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -525,7 +562,14 @@ private fun LxPureRoot(container: AppContainer) {
         }
     }
 
+    val downloadedQualities = remember(downloads) {
+        downloads.asSequence()
+            .filter { it.status == DownloadStatus.COMPLETED && !it.filePath.isNullOrBlank() }
+            .associate { it.trackId to it.quality }
+    }
+
     LxPureTheme(themeMode = settings.themeMode) {
+        CompositionLocalProvider(LocalDownloadedQualities provides downloadedQualities) {
         val lxColors = LocalLxColors.current
         val hasCurrentTrack = playerState.currentTrack != null
         val showBottomNav = backStack.isEmpty()
@@ -716,7 +760,8 @@ private fun LxPureRoot(container: AppContainer) {
                                 queueSource = PlaybackQueueSource(QueueSourceType.SEARCH, "搜索结果")
                             )
                         },
-                        onTrackMore = { track -> actionSheetTrack = track }
+                        onTrackMore = { track -> actionSheetTrack = track },
+                        onBatchDownload = { requestDownloadTracks(it) }
                     )
                 }
             } else {
@@ -746,7 +791,8 @@ private fun LxPureRoot(container: AppContainer) {
                                     PlaybackQueueSource(QueueSourceType.FAVORITES, "我喜欢的")
                                 )
                             },
-                            onTrackMore = { actionSheetTrack = it }
+                            onTrackMore = { actionSheetTrack = it },
+                            onBatchDownload = { requestDownloadTracks(it) }
                         )
 
                         LibraryCollectionType.LOCAL -> CollectionDetailScreen(
@@ -848,7 +894,8 @@ private fun LxPureRoot(container: AppContainer) {
                                     container.libraryRepository.clearHistory()
                                     showToast("已清空播放历史")
                                 }
-                            }
+                            },
+                            onBatchDownload = { requestDownloadTracks(it) }
                         )
                     }
 
@@ -927,7 +974,8 @@ private fun LxPureRoot(container: AppContainer) {
                                     }
                                     showToast(if (deleted) "已删除歌单" else "不能删除内置歌单或歌单已不存在")
                                 }
-                            }
+                            },
+                            onBatchDownload = { requestDownloadTracks(it) }
                         )
                     }
 
@@ -981,7 +1029,8 @@ private fun LxPureRoot(container: AppContainer) {
                                 }
                             }
                         },
-                        onTrackMore = { actionSheetTrack = it }
+                        onTrackMore = { actionSheetTrack = it },
+                        onBatchDownload = { requestDownloadTracks(it) }
                     )
 
                     is SubRoute.LeaderboardDetail -> OnlinePlaylistDetailScreen(
@@ -1034,7 +1083,8 @@ private fun LxPureRoot(container: AppContainer) {
                                 }
                             }
                         },
-                        onTrackMore = { actionSheetTrack = it }
+                        onTrackMore = { actionSheetTrack = it },
+                        onBatchDownload = { requestDownloadTracks(it) }
                     )
 
                     is SubRoute.AlbumDetail -> {
@@ -1096,7 +1146,8 @@ private fun LxPureRoot(container: AppContainer) {
                                     }
                                 }
                             },
-                            onTrackMore = { actionSheetTrack = it }
+                            onTrackMore = { actionSheetTrack = it },
+                            onBatchDownload = { requestDownloadTracks(it) }
                         )
                     }
 
@@ -1578,6 +1629,20 @@ private fun LxPureRoot(container: AppContainer) {
             )
         }
 
+        pendingDownloadTracks?.let { targets ->
+            val sheetTitle = if (targets.size == 1) "选择下载音质 · ${targets.first().title}" else "批量下载 ${targets.size} 首歌曲"
+            DownloadQualitySheet(
+                title = sheetTitle,
+                defaultQuality = settings.preferredQuality,
+                forceDarkStatusBar = isPlayerExpanded,
+                onDismiss = { pendingDownloadTracks = null },
+                onConfirm = { chosenQuality ->
+                    pendingDownloadTracks = null
+                    executeDownloadWithQuality(targets, chosenQuality)
+                }
+            )
+        }
+
         if (showKaraokeConfigRequiredDialog) {
             AlertDialog(
                 onDismissRequest = { showKaraokeConfigRequiredDialog = false },
@@ -1601,6 +1666,7 @@ private fun LxPureRoot(container: AppContainer) {
                     TextButton(onClick = { showKaraokeConfigRequiredDialog = false }) { Text("暂不") }
                 }
             )
+        }
         }
     }
 }

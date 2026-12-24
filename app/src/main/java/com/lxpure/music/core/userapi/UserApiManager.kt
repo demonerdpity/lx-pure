@@ -1235,7 +1235,8 @@ class UserApiManager private constructor(
         excludedSourceIds: Set<String> = emptySet(),
         excludedTrackIds: Set<String> = emptySet(),
         excludedSourcePlatforms: Set<String> = emptySet(),
-        excludedSourceTracks: Set<String> = emptySet()
+        excludedSourceTracks: Set<String> = emptySet(),
+        preserveIntermediateQualities: Boolean = false
     ): Result<ResolvedStream> = withContext(Dispatchers.IO) {
         if (strictSourceLock && preferredSourceId.isNullOrBlank()) {
             return@withContext Result.failure(IllegalStateException("未指定有效音源"))
@@ -1337,7 +1338,8 @@ class UserApiManager private constructor(
                 trackMissCounts = trackMissCounts,
                 includeCooling = false,
                 deadlineMs = deadlineMs,
-                strictSourceLock = strictSourceLock
+                strictSourceLock = strictSourceLock,
+                preserveIntermediateQualities = preserveIntermediateQualities
             )?.let { return@withContext Result.success(it) }
         }
 
@@ -1418,7 +1420,8 @@ class UserApiManager private constructor(
                     trackMissCounts = trackMissCounts,
                     includeCooling = true,
                     deadlineMs = deadlineMs,
-                    strictSourceLock = false
+                    strictSourceLock = false,
+                    preserveIntermediateQualities = preserveIntermediateQualities
                 )?.let { return@withContext Result.success(it) }
             }
             val allAlts = (attachedAlts + dynamicCandidates).distinctBy { it.id }
@@ -1434,7 +1437,8 @@ class UserApiManager private constructor(
                     trackMissCounts = trackMissCounts,
                     includeCooling = true,
                     deadlineMs = deadlineMs,
-                    strictSourceLock = false
+                    strictSourceLock = false,
+                    preserveIntermediateQualities = preserveIntermediateQualities
                 )?.let { return@withContext Result.success(it) }
             }
         }
@@ -1466,7 +1470,8 @@ class UserApiManager private constructor(
         trackMissCounts: ConcurrentHashMap<String, AtomicInteger>,
         includeCooling: Boolean,
         deadlineMs: Long,
-        strictSourceLock: Boolean = false
+        strictSourceLock: Boolean = false,
+        preserveIntermediateQualities: Boolean = false
     ): ResolvedStream? = raceCoordinator.tryResolveTracks(
         tracks = tracks,
         preferredQuality = preferredQuality,
@@ -1478,7 +1483,8 @@ class UserApiManager private constructor(
         trackMissCounts = trackMissCounts,
         includeCooling = includeCooling,
         deadlineMs = deadlineMs,
-        strictSourceLock = strictSourceLock
+        strictSourceLock = strictSourceLock,
+        preserveIntermediateQualities = preserveIntermediateQualities
     )
 
     private suspend fun verifyPlayableAudioUrl(url: String, expectedDurationMs: Long = 0L): Boolean =
@@ -1637,7 +1643,8 @@ internal class SourceRaceCoordinator(
         trackMissCounts: ConcurrentHashMap<String, AtomicInteger>,
         includeCooling: Boolean,
         deadlineMs: Long,
-        strictSourceLock: Boolean = false
+        strictSourceLock: Boolean = false,
+        preserveIntermediateQualities: Boolean = false
     ): ResolvedStream? {
         val qualityChain = AudioQuality.fallbackChain(preferredQuality)
 
@@ -1659,7 +1666,8 @@ internal class SourceRaceCoordinator(
                     prunedSourceTracks = prunedSourceTracks,
                     trackMissCounts = trackMissCounts,
                     includeCooling = false,
-                    ignoreCooldown = true
+                    ignoreCooldown = true,
+                    preserveIntermediateQualities = preserveIntermediateQualities
                 )
                 if (candidates.isEmpty()) continue
                 raceFirstValid(
@@ -1692,7 +1700,8 @@ internal class SourceRaceCoordinator(
                             prunedSourceTracks = prunedSourceTracks,
                             trackMissCounts = trackMissCounts,
                             includeCooling = false,
-                            ignoreCooldown = true
+                            ignoreCooldown = true,
+                            preserveIntermediateQualities = preserveIntermediateQualities
                         )
                         if (candidates.isEmpty()) continue
                         raceFirstValid(
@@ -1716,7 +1725,8 @@ internal class SourceRaceCoordinator(
                     trackMissCounts = trackMissCounts,
                     includeCooling = includeCooling,
                     initialSwitched = true,
-                    deadlineMs = deadlineMs
+                    deadlineMs = deadlineMs,
+                    preserveIntermediateQualities = preserveIntermediateQualities
                 )
             }
         }
@@ -1731,7 +1741,8 @@ internal class SourceRaceCoordinator(
             trackMissCounts = trackMissCounts,
             includeCooling = includeCooling,
             initialSwitched = false,
-            deadlineMs = deadlineMs
+            deadlineMs = deadlineMs,
+            preserveIntermediateQualities = preserveIntermediateQualities
         )
     }
 
@@ -1745,7 +1756,8 @@ internal class SourceRaceCoordinator(
         trackMissCounts: ConcurrentHashMap<String, AtomicInteger>,
         includeCooling: Boolean,
         initialSwitched: Boolean,
-        deadlineMs: Long
+        deadlineMs: Long,
+        preserveIntermediateQualities: Boolean = false
     ): ResolvedStream? {
         for (quality in qualityChain) {
             if (nowMs() >= deadlineMs) return null
@@ -1757,7 +1769,8 @@ internal class SourceRaceCoordinator(
                 prunedSourcePlatforms = prunedSourcePlatforms,
                 prunedSourceTracks = prunedSourceTracks,
                 trackMissCounts = trackMissCounts,
-                includeCooling = includeCooling
+                includeCooling = includeCooling,
+                preserveIntermediateQualities = preserveIntermediateQualities
             )
             if (candidates.isEmpty()) continue
 
@@ -1784,7 +1797,8 @@ internal class SourceRaceCoordinator(
         prunedSourceTracks: Set<String>,
         trackMissCounts: ConcurrentHashMap<String, AtomicInteger>,
         includeCooling: Boolean,
-        ignoreCooldown: Boolean = false
+        ignoreCooldown: Boolean = false,
+        preserveIntermediateQualities: Boolean = false
     ): List<UserApiManager.ResolveCandidate> {
         val result = mutableListOf<UserApiManager.ResolveCandidate>()
         for (track in tracks) {
@@ -1799,9 +1813,9 @@ internal class SourceRaceCoordinator(
                 if (platKey in prunedSourcePlatforms) continue
                 val trackKey = UserApiManager.sourceTrackKey(source.id, track.id)
                 if (trackKey in prunedSourceTracks) continue
-                // Skip redundant intermediate tiers (e.g. 320k after FLAC24 + FLAC both missed),
-                // but NEVER skip Q128K fallback which is frequently the only free/playable tier.
-                if (quality != AudioQuality.Q128K && (trackMissCounts[trackKey]?.get() ?: 0) >= 2) continue
+                // Skip redundant intermediate tiers during fast playback (e.g. 320k after FLAC24 + FLAC both missed),
+                // but NEVER skip Q128K fallback, and preserve every step when explicit download fallback is requested.
+                if (!preserveIntermediateQualities && quality != AudioQuality.Q128K && (trackMissCounts[trackKey]?.get() ?: 0) >= 2) continue
                 if (!ignoreCooldown) {
                     val cooling = isInCooldown(platKey)
                     if (includeCooling != cooling) continue

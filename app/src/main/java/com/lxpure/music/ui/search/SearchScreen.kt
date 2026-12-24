@@ -1,5 +1,6 @@
 package com.lxpure.music.ui.search
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,6 +30,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Refresh
@@ -63,7 +65,9 @@ import androidx.compose.ui.unit.dp
 import com.lxpure.music.core.musicsdk.MusicAggregator
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.Track
+import com.lxpure.music.ui.components.TrackBatchSelectionBar
 import com.lxpure.music.ui.components.TrackListItem
+import com.lxpure.music.ui.components.rememberTrackSelectionState
 import com.lxpure.music.ui.theme.LocalLxColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -95,7 +99,8 @@ fun SearchScreen(
     onSaveSearchQuery: (String) -> Unit,
     onClearSearchHistory: () -> Unit,
     onPlayTracks: (List<Track>, Int) -> Unit,
-    onTrackMore: (Track) -> Unit
+    onTrackMore: (Track) -> Unit,
+    onBatchDownload: ((List<Track>) -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
     val scope = rememberCoroutineScope()
@@ -114,6 +119,11 @@ fun SearchScreen(
     var searchGen by remember { mutableLongStateOf(0L) }
     var lastConsumedRequestId by remember { mutableLongStateOf(0L) }
     val currentOnConsumeSearchRequest by rememberUpdatedState(onConsumeSearchRequest)
+    val selection = rememberTrackSelectionState()
+
+    BackHandler(enabled = selection.active) {
+        selection.exit()
+    }
 
     fun executeSearch(keyword: String = query, targetScope: SearchScope = selectedScope) {
         val trimmed = keyword.trim()
@@ -166,6 +176,7 @@ fun SearchScreen(
 
     LaunchedEffect(searchGen) {
         if (searchGen > 0L) {
+            selection.exit()
             resultsListState.scrollToItem(0)
         }
     }
@@ -377,18 +388,81 @@ fun SearchScreen(
             }
 
             else -> {
+                val hasDownloadable = remember(results, onBatchDownload) {
+                    onBatchDownload != null && results.any { !it.isLocal }
+                }
+                if (selection.active && hasDownloadable && onBatchDownload != null) {
+                    TrackBatchSelectionBar(
+                        tracks = results,
+                        selection = selection,
+                        onDownloadSelected = { chosen ->
+                            onBatchDownload(chosen)
+                            selection.exit()
+                        }
+                    )
+                }
                 LazyColumn(
                     state = resultsListState,
                     modifier = Modifier.imePadding(),
                     contentPadding = PaddingValues(bottom = bottomPadding)
                 ) {
+                    if (hasDownloadable && !selection.active) {
+                        item(key = "search_batch_hint") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 18.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "长按歌曲可批量下载",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = lxColors.textTertiary
+                                )
+                                Surface(
+                                    onClick = { selection.enter() },
+                                    shape = RoundedCornerShape(50),
+                                    color = lxColors.surfaceElevated
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Checklist,
+                                            contentDescription = null,
+                                            tint = lxColors.accent,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = "多选",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = lxColors.textPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                     itemsIndexed(results, key = { idx, t -> "${t.id}_$idx" }) { index, track ->
+                        val canSelect = hasDownloadable && !track.isLocal
                         TrackListItem(
                             track = track,
                             isCurrent = track.id == currentTrackId,
                             isPlaying = isPlaying && track.id == currentTrackId,
                             showSourceBadge = true,
-                            onClick = { onPlayTracks(results, index) },
+                            selectionMode = selection.active,
+                            isSelected = track.id in selection.selectedIds,
+                            onLongClick = if (canSelect) ({ selection.enter(track.id) }) else null,
+                            onClick = {
+                                if (selection.active) {
+                                    if (canSelect) selection.toggle(track.id)
+                                } else {
+                                    onPlayTracks(results, index)
+                                }
+                            },
                             onMoreClick = { onTrackMore(track) }
                         )
                     }

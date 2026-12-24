@@ -22,6 +22,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import okhttp3.CacheControl
@@ -57,6 +59,7 @@ class DownloadManager private constructor(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val downloadSemaphore = Semaphore(permits = 3)
 
     init {
         if (recoverOnInit) {
@@ -110,6 +113,41 @@ class DownloadManager private constructor(
         }
     }
 
+    fun enqueueBatchDownload(
+        tracks: List<Track>,
+        preferredQuality: AudioQuality,
+        onSummary: ((queued: Int, skipped: Int) -> Unit)? = null
+    ) {
+        scope.launch {
+            var queued = 0
+            var skipped = 0
+            for (track in tracks.distinctBy(Track::id)) {
+                if (track.isLocal) {
+                    skipped++
+                    continue
+                }
+                if (activeJobs.containsKey(track.id)) {
+                    skipped++
+                    continue
+                }
+                val existing = downloadDao.getById(track.id)
+                if (existing != null && existing.status == DownloadStatus.COMPLETED.name) {
+                    val file = existing.filePath?.takeIf { it.isNotBlank() }?.let(::File)
+                    val existingQuality = AudioQuality.fromLxType(existing.quality)
+                    if (file != null && file.isFile && file.length() > 1024L &&
+                        existingQuality.priority >= preferredQuality.priority
+                    ) {
+                        skipped++
+                        continue
+                    }
+                }
+                enqueueDownload(track, preferredQuality, onFeedback = null)
+                queued++
+            }
+            onSummary?.invoke(queued, skipped)
+        }
+    }
+
     fun enqueueDownload(track: Track, preferredQuality: AudioQuality, onFeedback: ((String) -> Unit)? = null) {
         if (track.isLocal) {
             onFeedback?.invoke("本地音乐无需下载")
@@ -119,8 +157,16 @@ class DownloadManager private constructor(
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var partFile: File? = null
             var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
+            var previousCompleted: DownloadEntity? = null
             try {
-                val previousPath = downloadDao.getById(track.id)?.filePath
+                val previousRecord = downloadDao.getById(track.id)
+                val previousPath = previousRecord?.filePath
+                if (previousRecord != null && previousRecord.status == DownloadStatus.COMPLETED.name) {
+                    val prevFile = previousPath?.takeIf { it.isNotBlank() }?.let(::File)
+                    if (prevFile != null && prevFile.isFile && prevFile.length() > 1024L) {
+                        previousCompleted = previousRecord
+                    }
+                }
                 downloadDao.upsert(
                     DownloadEntity(
                         trackId = track.id,
@@ -134,6 +180,7 @@ class DownloadManager private constructor(
                     )
                 )
 
+                downloadSemaphore.withPermit {
                 val excludedTrackIds = mutableSetOf<String>()
                 val excludedSourcePlatforms = mutableSetOf<String>()
                 val excludedSourceTracks = mutableSetOf<String>()
@@ -145,7 +192,8 @@ class DownloadManager private constructor(
                         allowCrossPlatformFallback = true,
                         excludedTrackIds = excludedTrackIds.toSet(),
                         excludedSourcePlatforms = excludedSourcePlatforms.toSet(),
-                        excludedSourceTracks = excludedSourceTracks.toSet()
+                        excludedSourceTracks = excludedSourceTracks.toSet(),
+                        preserveIntermediateQualities = true
                     ).getOrElse { err ->
                         if (err is CancellationException || !currentCoroutineContext().isActive) {
                             throw CancellationException("Download cancelled during resolve")
@@ -153,9 +201,14 @@ class DownloadManager private constructor(
                         if (attempt > 0) {
                             throw IllegalStateException("获取到试听或截断音频，已放弃保存")
                         }
-                        markFailed(track, preferredQuality, err.message ?: "无法获取下载链接")
+                        val restored = previousCompleted
+                        if (restored != null) {
+                            downloadDao.upsert(restored)
+                        } else {
+                            markFailed(track, preferredQuality, err.message ?: "无法获取下载链接")
+                        }
                         onFeedback?.invoke(err.message ?: "下载失败")
-                        return@launch
+                        return@withPermit
                     }
 
                     ensureActive()
@@ -298,7 +351,7 @@ class DownloadManager private constructor(
                                         errorMessage = null
                                     )
                                 )
-                                onFeedback?.invoke("已离线保存《${track.title}》(${resolved.quality.badge})")
+                                onFeedback?.invoke("已离线保存《${track.title}》(${resolved.quality.downloadedLabel})")
                             }
                         }
                     } finally {
@@ -310,6 +363,7 @@ class DownloadManager private constructor(
                         break
                     }
                 }
+                }
             } catch (ce: CancellationException) {
                 partFile?.let { runCatching { it.delete() } }
                 throw ce
@@ -318,7 +372,12 @@ class DownloadManager private constructor(
                 if (!currentCoroutineContext().isActive) {
                     throw CancellationException("Download cancelled")
                 }
-                markFailed(track, preferredQuality, t.message ?: "下载中断")
+                val restored = previousCompleted
+                if (restored != null) {
+                    downloadDao.upsert(restored)
+                } else {
+                    markFailed(track, preferredQuality, t.message ?: "下载中断")
+                }
                 onFeedback?.invoke("下载失败：${t.message ?: "网络异常"}")
             } finally {
                 cancelHandle?.dispose()
