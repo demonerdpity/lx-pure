@@ -44,14 +44,16 @@ class BatchDownloadFallbackTest {
         val source = UserApiSource(
             id = "src_test",
             name = "Test Source",
-            version = "1.0",
-            author = "test",
             description = "",
-            scriptContent = "",
-            supportedPlatforms = mapOf("wy" to listOf("128k", "320k", "flac", "flac24bit")),
+            version = "1.0.0",
+            author = "test",
+            homepage = "",
+            script = "/* test */",
+            sourceUrl = null,
             enabled = true,
             priority = 0,
-            status = UserApiRuntimeStatus.READY
+            status = UserApiRuntimeStatus.READY,
+            supportedPlatforms = mapOf("wy" to listOf("128k", "320k", "flac", "flac24bit"))
         )
         val track = Track(
             id = "wy_fallback_1",
