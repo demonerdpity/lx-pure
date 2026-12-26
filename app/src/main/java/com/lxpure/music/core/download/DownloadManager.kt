@@ -20,6 +20,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -149,9 +150,39 @@ class DownloadManager private constructor(
     }
 
     fun enqueueDownload(track: Track, preferredQuality: AudioQuality, onFeedback: ((String) -> Unit)? = null) {
+        enqueueDownloadInternal(track, preferredQuality, onFeedback)
+    }
+
+    fun retryAllFailedDownloads(onSummary: ((queued: Int, skipped: Int) -> Unit)? = null) {
+        scope.launch {
+            val failedRecords = downloadDao.observeAll().first()
+                .filter { it.status == DownloadStatus.FAILED.name }
+            var queued = 0
+            var skipped = 0
+            for (entity in failedRecords) {
+                val track = entity.toTrackOrNull()
+                if (track == null || track.isLocal) {
+                    skipped++
+                    continue
+                }
+                if (enqueueDownloadInternal(track, entity.toQuality(), onFeedback = null)) {
+                    queued++
+                } else {
+                    skipped++
+                }
+            }
+            onSummary?.invoke(queued, skipped)
+        }
+    }
+
+    private fun enqueueDownloadInternal(
+        track: Track,
+        preferredQuality: AudioQuality,
+        onFeedback: ((String) -> Unit)?
+    ): Boolean {
         if (track.isLocal) {
             onFeedback?.invoke("本地音乐无需下载")
-            return
+            return false
         }
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -388,9 +419,10 @@ class DownloadManager private constructor(
         if (activeJobs.putIfAbsent(track.id, job) != null) {
             job.cancel()
             onFeedback?.invoke("《${track.title}》正在下载中")
-            return
+            return false
         }
         job.start()
+        return true
     }
 
     suspend fun getLocalCachedPath(trackId: String, expectedDurationMs: Long = 0L): String? = withContext(Dispatchers.IO) {

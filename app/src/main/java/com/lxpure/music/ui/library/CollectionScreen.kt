@@ -60,14 +60,17 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.lxpure.music.core.musicsdk.FormatUtils
 import com.lxpure.music.domain.model.DownloadRecord
+import com.lxpure.music.domain.model.DownloadStats
 import com.lxpure.music.domain.model.DownloadStatus
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.ui.components.AlbumArtwork
+import com.lxpure.music.ui.components.GlassCard
 import com.lxpure.music.ui.components.TrackBatchSelectionBar
 import com.lxpure.music.ui.components.TrackListFastScroller
 import com.lxpure.music.ui.components.TrackListItem
@@ -521,12 +524,21 @@ fun DownloadsDetailScreen(
     onPlayTrack: (Track) -> Unit,
     onPlayAllCompleted: ((List<Track>) -> Unit)? = null,
     onRetryDownload: ((Track) -> Unit)? = null,
+    onRetryAllFailed: (() -> Unit)? = null,
     onDeleteDownload: (String) -> Unit
 ) {
     val lxColors = LocalLxColors.current
     val completedTracks = remember(records) {
         records.filter { it.status == DownloadStatus.COMPLETED }.map { it.track }
     }
+    val stats = remember(records) { DownloadStats.from(records) }
+    val subtitle = if (records.isEmpty()) {
+        "离线播放零流量"
+    } else {
+        "共 ${stats.totalCount} 首 · 已完成 ${stats.completedCount} · 未完成 ${stats.incompleteCount}"
+    }
+    val showPlayAll = completedTracks.isNotEmpty() && onPlayAllCompleted != null
+    val showRetryAll = stats.failedCount > 0 && onRetryAllFailed != null
 
     Column(
         modifier = Modifier
@@ -544,7 +556,7 @@ fun DownloadsDetailScreen(
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text("离线下载", style = MaterialTheme.typography.titleLarge, color = lxColors.textPrimary)
-                Text("已完成 ${completedTracks.size} 首 · 离线播放零流量", style = MaterialTheme.typography.bodyMedium, color = lxColors.textSecondary)
+                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = lxColors.textSecondary)
             }
         }
 
@@ -554,26 +566,101 @@ fun DownloadsDetailScreen(
             }
         } else {
             LazyColumn(contentPadding = PaddingValues(bottom = bottomPadding)) {
-                if (completedTracks.isNotEmpty() && onPlayAllCompleted != null) {
+                item {
+                    GlassCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 6.dp),
+                        cornerRadius = 16.dp
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 14.dp)
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                DownloadStatItem(
+                                    label = "总曲目",
+                                    value = stats.totalCount,
+                                    valueColor = lxColors.textPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                DownloadStatItem(
+                                    label = "已完成",
+                                    value = stats.completedCount,
+                                    valueColor = Color(0xFF34D399),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                DownloadStatItem(
+                                    label = "未完成",
+                                    value = stats.incompleteCount,
+                                    valueColor = when {
+                                        stats.failedCount > 0 -> lxColors.danger
+                                        stats.inProgressCount > 0 -> lxColors.accent
+                                        else -> lxColors.textSecondary
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (stats.incompleteCount > 0) {
+                                Spacer(Modifier.height(10.dp))
+                                val detailText = when {
+                                    stats.inProgressCount > 0 && stats.failedCount > 0 ->
+                                        "进行中 ${stats.inProgressCount} 首 · 失败 ${stats.failedCount} 首"
+                                    stats.failedCount > 0 ->
+                                        "失败 ${stats.failedCount} 首，可点击下方按钮一键重试"
+                                    else ->
+                                        "正在下载 / 等待中 ${stats.inProgressCount} 首"
+                                }
+                                Text(
+                                    text = detailText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = lxColors.textSecondary,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+                }
+                if (showPlayAll || showRetryAll) {
                     item {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 18.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(horizontal = 18.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Button(
-                                onClick = { onPlayAllCompleted(completedTracks) },
-                                shape = RoundedCornerShape(50),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = lxColors.accent,
-                                    contentColor = MaterialTheme.colorScheme.onPrimary
-                                ),
-                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
-                            ) {
-                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("播放全部 (${completedTracks.size})")
+                            if (showPlayAll) {
+                                Button(
+                                    onClick = { onPlayAllCompleted?.invoke(completedTracks) },
+                                    shape = RoundedCornerShape(50),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = lxColors.accent,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("播放全部 (${completedTracks.size})", maxLines = 1)
+                                }
+                            }
+                            if (showRetryAll) {
+                                Button(
+                                    onClick = { onRetryAllFailed?.invoke() },
+                                    shape = RoundedCornerShape(50),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (showPlayAll) lxColors.accentSoft else lxColors.accent,
+                                        contentColor = if (showPlayAll) lxColors.accent else MaterialTheme.colorScheme.onPrimary
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("一键重试 (${stats.failedCount})", maxLines = 1)
+                                }
                             }
                         }
                     }
@@ -641,5 +728,31 @@ fun DownloadsDetailScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DownloadStatItem(
+    label: String,
+    value: Int,
+    valueColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val lxColors = LocalLxColors.current
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "$value",
+            style = MaterialTheme.typography.titleLarge,
+            color = valueColor
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = lxColors.textSecondary
+        )
     }
 }

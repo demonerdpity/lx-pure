@@ -856,6 +856,16 @@ private fun LxPureRoot(container: AppContainer) {
                                 )
                             },
                             onRetryDownload = { track -> triggerTrackDownload(track) },
+                            onRetryAllFailed = {
+                                container.downloadManager.retryAllFailedDownloads { queued, skipped ->
+                                    val msg = when {
+                                        queued > 0 && skipped > 0 -> "已开始重试 $queued 首失败曲目（跳过 $skipped 首）"
+                                        queued > 0 -> "已开始重试 $queued 首失败曲目"
+                                        else -> "暂无可重试的失败曲目"
+                                    }
+                                    showToast(msg)
+                                }
+                            },
                             onDeleteDownload = { id ->
                                 scope.launch {
                                     container.downloadManager.deleteDownload(id)

@@ -157,11 +157,75 @@ private final class TrackDownloadDelegate: NSObject, URLSessionDownloadDelegate,
     }
 }
 
+private final class DownloadConcurrencyLimiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var available: Int
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    init(limit: Int = 3) {
+        self.available = max(1, limit)
+    }
+
+    func acquire() async -> Bool {
+        if Task.isCancelled {
+            return false
+        }
+        lock.lock()
+        if available > 0 {
+            available -= 1
+            lock.unlock()
+            return true
+        }
+        lock.unlock()
+
+        let waiterId = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(returning: false)
+                    return
+                }
+                if available > 0 {
+                    available -= 1
+                    lock.unlock()
+                    continuation.resume(returning: true)
+                    return
+                }
+                waiters.append((id: waiterId, continuation: continuation))
+                lock.unlock()
+            }
+        } onCancel: {
+            lock.lock()
+            var cancelledContinuation: CheckedContinuation<Bool, Never>?
+            if let idx = waiters.firstIndex(where: { $0.id == waiterId }) {
+                cancelledContinuation = waiters.remove(at: idx).continuation
+            }
+            lock.unlock()
+            cancelledContinuation?.resume(returning: false)
+        }
+    }
+
+    func release() {
+        lock.lock()
+        if waiters.isEmpty {
+            available += 1
+            lock.unlock()
+            return
+        }
+        let next = waiters.removeFirst()
+        lock.unlock()
+        next.continuation.resume(returning: true)
+    }
+}
+
 final class DownloadManager: @unchecked Sendable {
     private let libraryStore: LibraryStore
     private let session: URLSession
     private let userApiManager: UserApiManager
     private let customDownloadDirectory: URL?
+    private let concurrencyLimiter: DownloadConcurrencyLimiter
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.lxpure.download.io", qos: .userInitiated)
     private var activeTasks: [String: Task<Void, Never>] = [:]
@@ -184,12 +248,14 @@ final class DownloadManager: @unchecked Sendable {
         libraryStore: LibraryStore,
         session: URLSession,
         userApiManager: UserApiManager,
-        downloadDirectory: URL? = nil
+        downloadDirectory: URL? = nil,
+        maxConcurrentDownloads: Int = 3
     ) {
         self.libraryStore = libraryStore
         self.session = session
         self.userApiManager = userApiManager
         self.customDownloadDirectory = downloadDirectory
+        self.concurrencyLimiter = DownloadConcurrencyLimiter(limit: maxConcurrentDownloads)
 
         // Reconcile any .queued/.downloading rows stranded by a previous force-quit/crash
         Task { [weak self] in
@@ -280,9 +346,22 @@ final class DownloadManager: @unchecked Sendable {
         preferredQuality: AudioQuality,
         onFeedback: (@MainActor @Sendable (String) -> Void)? = nil
     ) {
+        _ = enqueueDownloadInternal(
+            track: track,
+            preferredQuality: preferredQuality,
+            onFeedback: onFeedback
+        )
+    }
+
+    @discardableResult
+    private func enqueueDownloadInternal(
+        track: Track,
+        preferredQuality: AudioQuality,
+        onFeedback: (@MainActor @Sendable (String) -> Void)?
+    ) -> Bool {
         if track.isLocal {
             Task { @MainActor in onFeedback?("本地音乐无需下载") }
-            return
+            return false
         }
 
         let token = UUID()
@@ -306,6 +385,41 @@ final class DownloadManager: @unchecked Sendable {
 
         if !started {
             Task { @MainActor in onFeedback?("《\(track.title)》正在下载中") }
+        }
+        return started
+    }
+
+    func retryAllFailedDownloads(
+        onSummary: (@MainActor @Sendable (Int, Int) -> Void)? = nil
+    ) {
+        Task { [weak self] in
+            guard let self else { return }
+            let failedRecords = await MainActor.run {
+                self.libraryStore.downloads.filter { $0.status == .failed }
+            }
+            var queued = 0
+            var skipped = 0
+            for record in failedRecords {
+                if record.track.isLocal {
+                    skipped += 1
+                    continue
+                }
+                let started = self.enqueueDownloadInternal(
+                    track: record.track,
+                    preferredQuality: record.quality,
+                    onFeedback: nil
+                )
+                if started {
+                    queued += 1
+                } else {
+                    skipped += 1
+                }
+            }
+            if let onSummary {
+                await MainActor.run {
+                    onSummary(queued, skipped)
+                }
+            }
         }
     }
 
@@ -345,6 +459,15 @@ final class DownloadManager: @unchecked Sendable {
             return prev
         }
         guard !Task.isCancelled && isTokenActive(track.id, token: token) else { return }
+
+        let acquired = await concurrencyLimiter.acquire()
+        if !acquired || Task.isCancelled || !isTokenActive(track.id, token: token) {
+            if acquired {
+                concurrencyLimiter.release()
+            }
+            return
+        }
+        defer { concurrencyLimiter.release() }
 
         let resolveResult = await userApiManager.resolveStream(
             track: track,

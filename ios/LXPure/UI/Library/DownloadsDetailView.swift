@@ -8,8 +8,13 @@ struct DownloadsDetailView: View {
     let onPlayTracks: ([Track], Int) -> Void
     let onDeleteDownload: (DownloadRecord) -> Void
     let onRetryDownload: (Track) -> Void
+    let onRetryAllFailed: () -> Void
 
     @Environment(\.lxPalette) private var lx
+
+    private var stats: DownloadStats {
+        DownloadStats.from(downloads)
+    }
 
     private var completedTracks: [Track] {
         downloads.filter { $0.status == .completed }.map(\.track)
@@ -18,21 +23,77 @@ struct DownloadsDetailView: View {
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 10) {
-                if !completedTracks.isEmpty {
-                    HStack {
-                        Button {
-                            onPlayTracks(completedTracks, 0)
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "play.fill")
-                                Text("播放全部离线 (\(completedTracks.count))")
+                if !downloads.isEmpty {
+                    GlassCard(cornerRadius: 16) {
+                        VStack(spacing: 8) {
+                            HStack(spacing: 0) {
+                                statColumn(
+                                    title: "总曲目",
+                                    value: "\(stats.totalCount)",
+                                    color: lx.textPrimary
+                                )
+                                statColumn(
+                                    title: "已完成",
+                                    value: "\(stats.completedCount)",
+                                    color: lx.success
+                                )
+                                statColumn(
+                                    title: "未完成",
+                                    value: "\(stats.incompleteCount)",
+                                    color: incompleteStatColor
+                                )
                             }
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(lx.onAccent)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 9)
-                            .background(lx.accent)
-                            .clipShape(Capsule())
+                            if stats.incompleteCount > 0 {
+                                Text(incompleteDetailText)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(lx.textSecondary)
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                        .padding(.vertical, 12)
+                        .padding(.horizontal, 12)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                }
+
+                if !completedTracks.isEmpty || stats.failedCount > 0 {
+                    HStack(spacing: 10) {
+                        if !completedTracks.isEmpty {
+                            Button {
+                                onPlayTracks(completedTracks, 0)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "play.fill")
+                                    Text("播放全部离线 (\(completedTracks.count))")
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(lx.onAccent)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(lx.accent)
+                                .clipShape(Capsule())
+                            }
+                        }
+                        if stats.failedCount > 0 {
+                            Button {
+                                onRetryAllFailed()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.clockwise")
+                                    Text("一键重试 (\(stats.failedCount))")
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(completedTracks.isEmpty ? lx.onAccent : lx.accent)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(completedTracks.isEmpty ? lx.accent : lx.accentSoft)
+                                .clipShape(Capsule())
+                            }
                         }
                         Spacer()
                     }
@@ -129,6 +190,37 @@ struct DownloadsDetailView: View {
         .background(lx.background)
         .navigationTitle("离线下载")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var incompleteStatColor: Color {
+        if stats.failedCount > 0 { return lx.danger }
+        if stats.inProgressCount > 0 { return lx.accent }
+        return lx.textSecondary
+    }
+
+    private var incompleteDetailText: String {
+        if stats.inProgressCount > 0 && stats.failedCount > 0 {
+            return "进行中 \(stats.inProgressCount) 首 · 失败 \(stats.failedCount) 首"
+        }
+        if stats.failedCount > 0 {
+            return "失败 \(stats.failedCount) 首，可点击下方按钮一键重试"
+        }
+        if stats.inProgressCount > 0 {
+            return "正在下载 / 等待中 \(stats.inProgressCount) 首"
+        }
+        return ""
+    }
+
+    private func statColumn(title: String, value: String, color: Color) -> some View {
+        VStack(spacing: 4) {
+            Text(value)
+                .font(.system(size: 18, weight: .bold))
+                .foregroundColor(color)
+            Text(title)
+                .font(.system(size: 11))
+                .foregroundColor(lx.textSecondary)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func statusText(for record: DownloadRecord) -> String {

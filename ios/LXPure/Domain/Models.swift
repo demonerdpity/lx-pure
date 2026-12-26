@@ -571,6 +571,37 @@ struct DownloadRecord: Codable, Identifiable, Hashable, Sendable {
     var id: String { trackId }
 }
 
+struct DownloadStats: Equatable, Sendable {
+    let totalCount: Int
+    let completedCount: Int
+    let inProgressCount: Int
+    let failedCount: Int
+
+    var incompleteCount: Int { inProgressCount + failedCount }
+
+    static func from(_ records: [DownloadRecord]) -> DownloadStats {
+        var completed = 0
+        var inProgress = 0
+        var failed = 0
+        for record in records {
+            switch record.status {
+            case .completed:
+                completed += 1
+            case .queued, .downloading:
+                inProgress += 1
+            case .failed:
+                failed += 1
+            }
+        }
+        return DownloadStats(
+            totalCount: records.count,
+            completedCount: completed,
+            inProgressCount: inProgress,
+            failedCount: failed
+        )
+    }
+}
+
 struct AppSettings: Codable, Equatable, Sendable {
     var preferredQuality: AudioQuality = .flac
     var autoFallbackSource: Bool = true

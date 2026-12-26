@@ -4682,4 +4682,261 @@ final class PlayerAndRacingTests: XCTestCase {
         XCTAssertFalse(remoteRacePlayer.state.isPlaying)
         XCTAssertFalse(remoteRacePlayer.state.isBuffering)
     }
+
+    @MainActor
+    func testDownloadManagerRetryAllFailedRespectsQualityConcurrencyAndCancellation() async throws {
+        let flacSample = Self.makePaddedFlacSample(
+            sampleRateHz: 44_100,
+            totalSamples: 7_938_000,
+            totalLength: 8_192
+        )
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/retry-api") {
+                let items = URLComponents(string: url)?.queryItems ?? []
+                let id = items.first(where: { $0.name == "id" })?.value ?? "unknown"
+                let q = items.first(where: { $0.name == "q" })?.value ?? "128k"
+                let audioUrl = "https://mock.retrytest.test/audio?id=\(id)&q=\(q)"
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data("{\"url\":\"\(audioUrl)\"}".utf8)
+                )
+            }
+            if url.contains("/audio") {
+                if req.value(forHTTPHeaderField: "Range") != nil {
+                    return MockHttpStub(
+                        statusCode: 206,
+                        headers: [
+                            "Content-Type": "audio/flac",
+                            "Content-Length": "\(flacSample.count)",
+                            "Content-Range": "bytes 0-4095/28500000"
+                        ],
+                        body: flacSample
+                    )
+                }
+                let delay: TimeInterval = url.contains("id=wy_limit_a") ? 0.8 : 0
+                return MockHttpStub(
+                    statusCode: 200,
+                    headers: [
+                        "Content-Type": "audio/flac",
+                        "Content-Length": "\(flacSample.count)"
+                    ],
+                    body: flacSample,
+                    delaySeconds: delay
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment()
+        defer { env.player.clearQueue() }
+        _ = try await importAndWaitReady(
+            makeHttpScript(
+                name: "RetryAllSource",
+                requestUrlExpr: "'https://mock.retrytest.test/retry-api?id=' + info.musicInfo.id + '&q=' + info.type"
+            ),
+            into: env.userApi
+        )
+
+        let dlDir = env.tempDir.appendingPathComponent("downloads_retry", isDirectory: true)
+        try FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
+        let dm = DownloadManager(
+            libraryStore: env.libraryStore,
+            session: env.session,
+            userApiManager: env.userApi,
+            downloadDirectory: dlDir
+        )
+
+        // 1. No failed records -> (0, 0)
+        let emptySummary = await withCheckedContinuation { (cont: CheckedContinuation<(Int, Int), Never>) in
+            dm.retryAllFailedDownloads { queued, skipped in
+                cont.resume(returning: (queued, skipped))
+            }
+        }
+        XCTAssertEqual(emptySummary.0, 0)
+        XCTAssertEqual(emptySummary.1, 0)
+
+        // 2. Mixed records: completed + failed flac + failed 128k + failed local
+        let completedTrack = Track(
+            id: "wy_retry_done",
+            title: "Retry Done",
+            artist: "Tester",
+            source: .wy,
+            songmid: "8101",
+            durationMs: 180_000,
+            qualities: [QualityInfo(type: "flac"), QualityInfo(type: "128k")]
+        )
+        let flacTrack = Track(
+            id: "wy_retry_flac",
+            title: "Retry Flac",
+            artist: "Tester",
+            source: .wy,
+            songmid: "8102",
+            durationMs: 180_000,
+            qualities: [QualityInfo(type: "flac"), QualityInfo(type: "128k")]
+        )
+        let q128Track = Track(
+            id: "wy_retry_128",
+            title: "Retry 128",
+            artist: "Tester",
+            source: .wy,
+            songmid: "8103",
+            durationMs: 180_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "flac")]
+        )
+        let localTrack = Track(
+            id: "local_retry_skip",
+            title: "Retry Local",
+            artist: "Tester",
+            source: .local,
+            localUri: "/tmp/retry_local.mp3"
+        )
+
+        env.libraryStore.upsertDownload(DownloadRecord(
+            trackId: completedTrack.id,
+            track: completedTrack,
+            quality: .flac,
+            status: .completed,
+            progress: 1.0,
+            filePath: "already_done.flac",
+            totalBytes: 12_345,
+            errorMessage: nil,
+            updatedAt: 1_000
+        ))
+        env.libraryStore.upsertDownload(DownloadRecord(
+            trackId: flacTrack.id,
+            track: flacTrack,
+            quality: .flac,
+            status: .failed,
+            progress: 0,
+            filePath: nil,
+            totalBytes: 0,
+            errorMessage: "旧失败",
+            updatedAt: 2_000
+        ))
+        env.libraryStore.upsertDownload(DownloadRecord(
+            trackId: q128Track.id,
+            track: q128Track,
+            quality: .q128k,
+            status: .failed,
+            progress: 0,
+            filePath: nil,
+            totalBytes: 0,
+            errorMessage: "旧失败",
+            updatedAt: 3_000
+        ))
+        env.libraryStore.upsertDownload(DownloadRecord(
+            trackId: localTrack.id,
+            track: localTrack,
+            quality: .q128k,
+            status: .failed,
+            progress: 0,
+            filePath: nil,
+            totalBytes: 0,
+            errorMessage: "旧失败",
+            updatedAt: 4_000
+        ))
+
+        let retrySummary = await withCheckedContinuation { (cont: CheckedContinuation<(Int, Int), Never>) in
+            dm.retryAllFailedDownloads { queued, skipped in
+                cont.resume(returning: (queued, skipped))
+            }
+        }
+        XCTAssertEqual(retrySummary.0, 2)
+        XCTAssertEqual(retrySummary.1, 1)
+
+        let retriedBoth = await waitUntilOnMain(timeoutSeconds: 8.0) {
+            env.libraryStore.downloadRecord(for: flacTrack.id)?.status == .completed &&
+                env.libraryStore.downloadRecord(for: q128Track.id)?.status == .completed
+        }
+        XCTAssertTrue(retriedBoth)
+        XCTAssertEqual(env.libraryStore.downloadRecord(for: flacTrack.id)?.quality, .flac)
+        XCTAssertEqual(env.libraryStore.downloadRecord(for: q128Track.id)?.quality, .q128k)
+
+        let doneRecord = env.libraryStore.downloadRecord(for: completedTrack.id)
+        XCTAssertEqual(doneRecord?.status, .completed)
+        XCTAssertEqual(doneRecord?.quality, .flac)
+        XCTAssertEqual(doneRecord?.filePath, "already_done.flac")
+
+        let skippedLocal = env.libraryStore.downloadRecord(for: localTrack.id)
+        XCTAssertEqual(skippedLocal?.status, .failed)
+        XCTAssertNil(MockURLProtocol.requestedURLs.first { $0.contains("id=\(localTrack.id)") })
+
+        // 3. Concurrency limit 1: queued retry can be cancelled cleanly while waiting on permit
+        let limitDir = env.tempDir.appendingPathComponent("downloads_limit", isDirectory: true)
+        try FileManager.default.createDirectory(at: limitDir, withIntermediateDirectories: true)
+        let limitedDm = DownloadManager(
+            libraryStore: env.libraryStore,
+            session: env.session,
+            userApiManager: env.userApi,
+            downloadDirectory: limitDir,
+            maxConcurrentDownloads: 1
+        )
+        // Let init's reconcileInterruptedDownloads task settle before enqueuing
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let limitTrackA = Track(
+            id: "wy_limit_a",
+            title: "Limit A",
+            artist: "Tester",
+            source: .wy,
+            songmid: "8201",
+            durationMs: 180_000,
+            qualities: [QualityInfo(type: "flac"), QualityInfo(type: "128k")]
+        )
+        let limitTrackB = Track(
+            id: "wy_limit_b",
+            title: "Limit B",
+            artist: "Tester",
+            source: .wy,
+            songmid: "8202",
+            durationMs: 180_000,
+            qualities: [QualityInfo(type: "flac"), QualityInfo(type: "128k")]
+        )
+        env.libraryStore.upsertDownload(DownloadRecord(
+            trackId: limitTrackB.id,
+            track: limitTrackB,
+            quality: .flac,
+            status: .failed,
+            progress: 0,
+            filePath: nil,
+            totalBytes: 0,
+            errorMessage: "旧失败",
+            updatedAt: 5_000
+        ))
+
+        // Occupy the sole permit deterministically with limitTrackA first
+        limitedDm.enqueueDownload(track: limitTrackA, preferredQuality: .flac)
+        let firstDownloading = await waitUntilOnMain(timeoutSeconds: 8.0) {
+            env.libraryStore.downloadRecord(for: limitTrackA.id)?.status == .downloading
+        }
+        XCTAssertTrue(firstDownloading)
+
+        // Retry all failed (limitTrackB + skipped localTrack): limitTrackB must wait in .queued
+        let limitSummary = await withCheckedContinuation { (cont: CheckedContinuation<(Int, Int), Never>) in
+            limitedDm.retryAllFailedDownloads { queued, skipped in
+                cont.resume(returning: (queued, skipped))
+            }
+        }
+        XCTAssertEqual(limitSummary.0, 1)
+        XCTAssertEqual(limitSummary.1, 1)
+
+        let secondQueued = await waitUntilOnMain(timeoutSeconds: 8.0) {
+            env.libraryStore.downloadRecord(for: limitTrackB.id)?.status == .queued
+        }
+        XCTAssertTrue(secondQueued)
+        XCTAssertFalse(MockURLProtocol.requestedURLs.contains { $0.contains("id=\(limitTrackB.id)") })
+
+        // Cancel & delete queued task while waiting on permit; must not stall or write .failed
+        await limitedDm.deleteDownload(trackId: limitTrackB.id)
+        XCTAssertNil(env.libraryStore.downloadRecord(for: limitTrackB.id))
+
+        let firstCompleted = await waitUntilOnMain(timeoutSeconds: 8.0) {
+            env.libraryStore.downloadRecord(for: limitTrackA.id)?.status == .completed
+        }
+        XCTAssertTrue(firstCompleted)
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertNil(env.libraryStore.downloadRecord(for: limitTrackB.id))
+        XCTAssertFalse(MockURLProtocol.requestedURLs.contains { $0.contains("id=\(limitTrackB.id)") })
+    }
 }

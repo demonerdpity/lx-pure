@@ -3577,6 +3577,58 @@ final class CoreProtocolTests: XCTestCase {
         let reloadedTrue = SettingsStore(defaults: defaults)
         XCTAssertTrue(reloadedTrue.settings.disableAutoPlayOnLaunch)
     }
+
+    func testDownloadStatsSummaryCounts() {
+        func record(_ id: String, _ status: DownloadStatus) -> DownloadRecord {
+            let track = Track(id: id, title: id, artist: "Tester")
+            return DownloadRecord(
+                trackId: id,
+                track: track,
+                quality: .flac,
+                status: status,
+                progress: 0,
+                filePath: nil,
+                totalBytes: 0,
+                errorMessage: nil,
+                updatedAt: 0
+            )
+        }
+
+        let empty = DownloadStats.from([])
+        XCTAssertEqual(empty, DownloadStats(
+            totalCount: 0,
+            completedCount: 0,
+            inProgressCount: 0,
+            failedCount: 0
+        ))
+        XCTAssertEqual(empty.incompleteCount, 0)
+
+        let allCompleted = DownloadStats.from([
+            record("done_a", .completed),
+            record("done_b", .completed)
+        ])
+        XCTAssertEqual(allCompleted, DownloadStats(
+            totalCount: 2,
+            completedCount: 2,
+            inProgressCount: 0,
+            failedCount: 0
+        ))
+        XCTAssertEqual(allCompleted.incompleteCount, 0)
+
+        let mixed = DownloadStats.from([
+            record("done", .completed),
+            record("waiting", .queued),
+            record("active", .downloading),
+            record("broken", .failed)
+        ])
+        XCTAssertEqual(mixed, DownloadStats(
+            totalCount: 4,
+            completedCount: 1,
+            inProgressCount: 2,
+            failedCount: 1
+        ))
+        XCTAssertEqual(mixed.incompleteCount, 3)
+    }
 }
 
 private final class SendableBoolLog: @unchecked Sendable {

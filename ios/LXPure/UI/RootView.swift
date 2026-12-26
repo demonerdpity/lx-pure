@@ -575,7 +575,20 @@ struct RootView: View {
                             showToast("已删除离线文件")
                         }
                     },
-                    onRetryDownload: { triggerTrackDownload($0) }
+                    onRetryDownload: { triggerTrackDownload($0) },
+                    onRetryAllFailed: {
+                        container.downloadManager.retryAllFailedDownloads { queued, skipped in
+                            let msg: String
+                            if queued > 0 && skipped > 0 {
+                                msg = "已开始重试 \(queued) 首失败曲目（跳过 \(skipped) 首）"
+                            } else if queued > 0 {
+                                msg = "已开始重试 \(queued) 首失败曲目"
+                            } else {
+                                msg = "暂无可重试的失败曲目"
+                            }
+                            showToast(msg)
+                        }
+                    }
                 )
 
             case .history:

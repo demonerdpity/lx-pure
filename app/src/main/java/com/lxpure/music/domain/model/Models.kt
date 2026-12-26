@@ -316,6 +316,36 @@ data class DownloadRecord(
     val updatedAt: Long
 )
 
+data class DownloadStats(
+    val totalCount: Int,
+    val completedCount: Int,
+    val inProgressCount: Int,
+    val failedCount: Int
+) {
+    val incompleteCount: Int get() = inProgressCount + failedCount
+
+    companion object {
+        fun from(records: List<DownloadRecord>): DownloadStats {
+            var completed = 0
+            var inProgress = 0
+            var failed = 0
+            for (record in records) {
+                when (record.status) {
+                    DownloadStatus.COMPLETED -> completed++
+                    DownloadStatus.QUEUED, DownloadStatus.DOWNLOADING -> inProgress++
+                    DownloadStatus.FAILED -> failed++
+                }
+            }
+            return DownloadStats(
+                totalCount = records.size,
+                completedCount = completed,
+                inProgressCount = inProgress,
+                failedCount = failed
+            )
+        }
+    }
+}
+
 data class AppSettings(
     val preferredQuality: AudioQuality = AudioQuality.FLAC,
     val autoFallbackSource: Boolean = true,
